@@ -4,6 +4,7 @@ import {
   Banknote,
   Calendar,
   Check,
+  CheckCircle2,
   DatabaseBackup,
   Edit3,
   FolderTree,
@@ -190,6 +191,50 @@ export function AccountsPage({ accountsData, categories, onDataChanged }: Accoun
       alert(err instanceof Error ? err.message : '盤點失敗')
     } finally {
       setCounting(false)
+    }
+  }
+
+  const handleToggleAccountReconcile = async (acc: Account) => {
+    const unrec = acc.unreconciled_count ?? 0
+    const nextFlag = unrec > 0
+    const todayStr = new Date().toISOString().slice(0, 10)
+    const msg = nextFlag
+      ? `確定將「${acc.name}」截至今日（${todayStr}）的 ${unrec} 筆未核對明細全部標記為已對帳？`
+      : `「${acc.name}」目前截至今日已全數對帳，確定取消這些明細的對帳勾選？`
+    if (!confirm(msg)) return
+    try {
+      const res = await api.reconcileAccount(acc.id, { is_reconciled: nextFlag })
+      onDataChanged()
+      showToast(res.message)
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '更新對帳狀態失敗')
+    }
+  }
+
+  const handleBatchReconcileFiltered = async () => {
+    const targets = sortedFilteredAccounts.filter((a) => (a.unreconciled_count ?? 0) > 0)
+    if (targets.length === 0) return
+    const typeLabel =
+      accTypeFilter === 'all' ? '目前顯示帳戶' : ACCOUNT_TYPE_LABELS[accTypeFilter] ?? accTypeFilter
+    const todayStr = new Date().toISOString().slice(0, 10)
+    if (
+      !confirm(
+        `確定將「${typeLabel}」共 ${targets.length} 個帳戶截至今日（${todayStr}）的所有未核對明細批次標記為已對帳？`,
+      )
+    ) {
+      return
+    }
+    try {
+      const res = await api.batchReconcileAccounts({
+        account_ids: targets.map((a) => a.id),
+        is_reconciled: true,
+      })
+      onDataChanged()
+      showToast(
+        `已將 ${res.account_count} 個帳戶截至 ${res.up_to_date} 的 ${res.updated_count} 筆明細全部標記為已對帳`,
+      )
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '批次對帳失敗')
     }
   }
 
@@ -560,17 +605,30 @@ export function AccountsPage({ accountsData, categories, onDataChanged }: Accoun
                 })}
               </div>
 
-              {inactiveAccCount > 0 && (
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-slate-600">
-                  <input
-                    type="checkbox"
-                    checked={showInactiveAccs}
-                    onChange={(e) => setShowInactiveAccs(e.target.checked)}
-                    className="rounded accent-indigo-600"
-                  />
-                  顯示已封存帳戶 ({inactiveAccCount})
-                </label>
-              )}
+              <div className="flex flex-wrap items-center gap-3">
+                {sortedFilteredAccounts.some((a) => (a.unreconciled_count ?? 0) > 0) && (
+                  <button
+                    type="button"
+                    onClick={handleBatchReconcileFiltered}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700 hover:bg-emerald-100"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    將目前篩選帳戶全部對帳 (
+                    {sortedFilteredAccounts.filter((a) => (a.unreconciled_count ?? 0) > 0).length} 戶)
+                  </button>
+                )}
+                {inactiveAccCount > 0 && (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-slate-600">
+                    <input
+                      type="checkbox"
+                      checked={showInactiveAccs}
+                      onChange={(e) => setShowInactiveAccs(e.target.checked)}
+                      className="rounded accent-indigo-600"
+                    />
+                    顯示已封存帳戶 ({inactiveAccCount})
+                  </label>
+                )}
+              </div>
             </div>
 
             {/* Accounts Table */}
@@ -585,6 +643,7 @@ export function AccountsPage({ accountsData, categories, onDataChanged }: Accoun
                     <th className="py-2.5 pr-3 text-right font-medium">基準日期初餘額</th>
                     <th className="py-2.5 pr-3 text-right font-medium">基準日後筆數</th>
                     <th className="py-2.5 pr-3 text-right font-medium">目前滾算餘額</th>
+                    <th className="py-2.5 px-2 text-center font-medium">核對</th>
                     <th className="py-2.5 text-right font-medium">操作</th>
                   </tr>
                 </thead>
@@ -649,6 +708,35 @@ export function AccountsPage({ accountsData, categories, onDataChanged }: Accoun
                         }`}
                       >
                         {fmtMoney(acc.current_balance, acc.currency)}
+                      </td>
+                      <td className="py-2.5 px-2 text-center">
+                        {(acc.tx_count_up_to_today ?? acc.total_tx_count) === 0 ? (
+                          <span className="text-xs text-slate-300">—</span>
+                        ) : (
+                          <div className="inline-flex flex-col items-center">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleAccountReconcile(acc)}
+                              title={
+                                (acc.unreconciled_count ?? 0) === 0
+                                  ? '截至今日已全數對帳（點擊取消核對）'
+                                  : `尚有 ${acc.unreconciled_count} 筆未對帳（點擊一次標記截至今日已對帳）`
+                              }
+                              className={`rounded-full p-1 transition ${
+                                (acc.unreconciled_count ?? 0) === 0
+                                  ? 'text-emerald-600 hover:bg-emerald-50'
+                                  : 'text-slate-300 hover:bg-slate-100 hover:text-slate-500'
+                              }`}
+                            >
+                              <CheckCircle2 className="h-4 w-4" />
+                            </button>
+                            {(acc.unreconciled_count ?? 0) > 0 && (
+                              <span className="text-[10px] leading-none text-slate-400 tabular-nums">
+                                未對 {acc.unreconciled_count}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="whitespace-nowrap py-2.5 text-right">
                         <button

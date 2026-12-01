@@ -253,10 +253,45 @@ def batch_settle_advances(payload: BatchSettleRequest, db: Session = Depends(get
 
 
 @router.delete("/{advance_id}")
-def delete_advance(advance_id: int, db: Session = Depends(get_db)):
+def delete_advance(
+    advance_id: int,
+    delete_linked_tx: bool = Query(default=True),
+    db: Session = Depends(get_db),
+):
     item = db.get(AdvanceItem, advance_id)
     if not item:
         raise HTTPException(status_code=404, detail="找不到代墊項目")
+
+    has_settlements = (
+        item.settled_amount > 0.01
+        or db.scalar(
+            select(AdvanceSettlement.id)
+            .where(AdvanceSettlement.advance_item_id == advance_id)
+            .limit(1)
+        )
+        is not None
+    )
+    if has_settlements:
+        raise HTTPException(
+            status_code=400,
+            detail="此代墊款已有核銷紀錄，請先至「明細與對帳中心」刪除對應的「代墊收回」交易還原為未收回後，再刪除此代墊項目",
+        )
+
+    source_tx_id = item.source_tx_id
+    deleted_tx_id = None
+
     db.delete(item)
+    db.flush()
+
+    if delete_linked_tx and source_tx_id:
+        other_ref = db.scalar(
+            select(AdvanceItem.id).where(AdvanceItem.source_tx_id == source_tx_id).limit(1)
+        )
+        if other_ref is None:
+            src_tx = db.get(Transaction, source_tx_id)
+            if src_tx is not None:
+                db.delete(src_tx)
+                deleted_tx_id = source_tx_id
+
     db.commit()
-    return {"deleted": advance_id}
+    return {"deleted": advance_id, "deleted_source_tx_id": deleted_tx_id}

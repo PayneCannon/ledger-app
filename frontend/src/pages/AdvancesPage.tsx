@@ -128,9 +128,27 @@ export function AdvancesPage({ accounts, refreshKey, onDataChanged }: AdvancesPa
   }
 
   const handleDelete = async (it: AdvanceItem) => {
-    if (!confirm(`確定刪除這筆代墊紀錄？（${it.counterparty_group} ${fmtMoney(it.amount)}）`)) return
-    await api.deleteAdvance(it.id)
-    onDataChanged()
+    if (it.settled_amount > 0.01 || it.status !== 'open') {
+      alert(
+        '此代墊款已有核銷紀錄，請先至「明細與對帳中心」刪除對應的「代墊收回」交易還原為未收回後，再刪除此代墊項目。',
+      )
+      return
+    }
+    const msg = it.source_tx_id
+      ? `確定刪除這筆代墊紀錄？（${it.counterparty_group} ${fmtMoney(it.amount)}）\n\n將同步刪除「明細與對帳中心」對應的代墊交易並回補付款帳戶餘額。`
+      : `確定刪除這筆代墊紀錄？（${it.counterparty_group} ${fmtMoney(it.amount)}）`
+    if (!confirm(msg)) return
+    try {
+      const res = await api.deleteAdvance(it.id, true)
+      onDataChanged()
+      showToast(
+        res.deleted_source_tx_id
+          ? '已刪除代墊款項，並同步刪除對帳明細及回補帳戶餘額'
+          : '已刪除代墊款項',
+      )
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '刪除失敗')
+    }
   }
 
   return (
@@ -415,7 +433,13 @@ export function AdvancesPage({ accounts, refreshKey, onDataChanged }: AdvancesPa
                         <button
                           onClick={() => handleDelete(it)}
                           className="rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                          title="刪除"
+                          title={
+                            it.settled_amount > 0.01 || it.status !== 'open'
+                              ? '已有核銷紀錄，請先至對帳中心刪除對應的代墊收回交易'
+                              : it.source_tx_id
+                                ? '刪除代墊與關聯對帳明細'
+                                : '刪除'
+                          }
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>

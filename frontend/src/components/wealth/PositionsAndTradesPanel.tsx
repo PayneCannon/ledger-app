@@ -133,6 +133,25 @@ export function PositionsTab({
     })
   }, [positions, strategyFilter, showClosed])
 
+  const filteredTotals = useMemo(() => {
+    let marketTwd = 0
+    let costTwd = 0
+    let unrealizedTwd = 0
+    let cashIncomeTwd = 0
+    for (const p of filteredPositions) {
+      marketTwd += p.market_value_twd
+      costTwd += p.cost_basis_twd
+      unrealizedTwd += p.unrealized_pnl_twd
+      cashIncomeTwd += p.cash_income_total * p.fx_rate
+    }
+    const unrealizedPct = costTwd > 0.01 ? (unrealizedTwd / costTwd) * 100 : 0
+    const activeLabel =
+      strategyFilter === 'all'
+        ? '全部項目'
+        : strategies.find((s) => s.id === strategyFilter)?.label ?? strategyFilter
+    return { marketTwd, costTwd, unrealizedTwd, unrealizedPct, cashIncomeTwd, activeLabel }
+  }, [filteredPositions, strategyFilter, strategies])
+
   const closedCount = positions.filter((p) => p.status === 'closed' || p.is_archived).length
 
   const strategyBadge = (stratId: string) => {
@@ -258,17 +277,36 @@ export function PositionsTab({
           )}
         </div>
 
-        <div className="text-xs text-slate-500 tabular-nums">
-          持有成本 {fmtMoney(portfolioCostTwd)} · 未實現損益{' '}
-          <span
-            className={
-              portfolioUnrealizedTwd >= 0
-                ? 'font-bold text-emerald-600'
-                : 'font-bold text-rose-600'
-            }
-          >
-            {portfolioUnrealizedTwd >= 0 ? '+' : ''}
-            {fmtMoney(portfolioUnrealizedTwd)}
+        <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 tabular-nums">
+          {strategyFilter !== 'all' && (
+            <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+              {filteredTotals.activeLabel}
+            </span>
+          )}
+          <span>
+            市值 <b className="text-slate-900">{fmtMoney(filteredTotals.marketTwd)}</b>
+          </span>
+          <span>·</span>
+          <span>
+            成本 {fmtMoney(strategyFilter === 'all' && !showClosed ? portfolioCostTwd : filteredTotals.costTwd)}
+          </span>
+          <span>·</span>
+          <span>
+            未實現{' '}
+            <span
+              className={
+                filteredTotals.unrealizedTwd >= 0
+                  ? 'font-bold text-emerald-600'
+                  : 'font-bold text-rose-600'
+              }
+            >
+              {filteredTotals.unrealizedTwd >= 0 ? '+' : ''}
+              {fmtMoney(
+                strategyFilter === 'all' && !showClosed
+                  ? portfolioUnrealizedTwd
+                  : filteredTotals.unrealizedTwd,
+              )}
+            </span>
           </span>
         </div>
       </div>
@@ -522,6 +560,42 @@ export function PositionsTab({
               </tr>
             )}
           </tbody>
+          {filteredPositions.length > 0 && (
+            <tfoot className="border-t-2 border-slate-200 bg-slate-50/90 font-semibold text-slate-800">
+              <tr>
+                <td className="py-2.5 pr-3">
+                  {filteredTotals.activeLabel} 小計（共 {filteredPositions.length} 檔）
+                </td>
+                <td className="py-2.5 pr-3 text-right" />
+                <td className="py-2.5 pr-3 text-right text-slate-600 tabular-nums">
+                  {fmtMoney(filteredTotals.costTwd)}
+                </td>
+                <td className="py-2.5 pr-3 text-right text-[11px] font-normal text-slate-400">
+                  總持有成本
+                </td>
+                <td className="py-2.5 pr-3 text-right font-bold text-indigo-900 tabular-nums">
+                  {fmtMoney(filteredTotals.marketTwd)}
+                </td>
+                <td
+                  className={`py-2.5 pr-3 text-right tabular-nums ${
+                    filteredTotals.unrealizedTwd >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                  }`}
+                >
+                  {filteredTotals.unrealizedTwd >= 0 ? '+' : ''}
+                  {fmtMoney(filteredTotals.unrealizedTwd)}
+                  <span className="ml-1 text-[10px] font-normal">
+                    ({filteredTotals.unrealizedPct >= 0 ? '+' : ''}
+                    {filteredTotals.unrealizedPct.toFixed(1)}%)
+                  </span>
+                </td>
+                <td className="py-2.5 pr-3 text-right text-emerald-700 tabular-nums">
+                  {fmtMoney(filteredTotals.cashIncomeTwd)}
+                </td>
+                <td className="py-2.5 pr-3 text-right" />
+                <td className="py-2.5 text-right" />
+              </tr>
+            </tfoot>
+          )}
         </table>
       </div>
 

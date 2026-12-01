@@ -29,6 +29,9 @@ def compute_account_balances(db: Session) -> list[dict[str, Any]]:
     effective_dates = {a.id: (a.opening_date or global_baseline) for a in accounts}
     tx_since_baseline = defaultdict(int)
     tx_total = defaultdict(int)
+    tx_up_to_today = defaultdict(int)
+    unreconciled_up_to_today = defaultdict(int)
+    today = date.today()
 
     # Fetch lightweight tuples for fast aggregation across 6,700+ rows
     rows = db.execute(
@@ -40,15 +43,25 @@ def compute_account_balances(db: Session) -> list[dict[str, Any]]:
             Transaction.amount,
             Transaction.to_amount,
             Transaction.is_cross_currency,
+            Transaction.is_reconciled,
         )
     ).all()
 
-    for occurred_at, tx_type, acc_id, to_acc_id, amount, to_amount, is_cross in rows:
+    for occurred_at, tx_type, acc_id, to_acc_id, amount, to_amount, is_cross, is_rec in rows:
         tx_date = occurred_at.date()
+        is_upto_today = tx_date <= today
         if acc_id in acc_map:
             tx_total[acc_id] += 1
-        if to_acc_id in acc_map:
+            if is_upto_today:
+                tx_up_to_today[acc_id] += 1
+                if not is_rec:
+                    unreconciled_up_to_today[acc_id] += 1
+        if to_acc_id in acc_map and to_acc_id != acc_id:
             tx_total[to_acc_id] += 1
+            if is_upto_today:
+                tx_up_to_today[to_acc_id] += 1
+                if not is_rec:
+                    unreconciled_up_to_today[to_acc_id] += 1
 
         if acc_id in acc_map and tx_date >= effective_dates[acc_id]:
             tx_since_baseline[acc_id] += 1
@@ -83,6 +96,8 @@ def compute_account_balances(db: Session) -> list[dict[str, Any]]:
                 "current_balance": round(balances[a.id], 2),
                 "tx_count_since_baseline": tx_since_baseline[a.id],
                 "total_tx_count": tx_total[a.id],
+                "tx_count_up_to_today": tx_up_to_today[a.id],
+                "unreconciled_count": unreconciled_up_to_today[a.id],
                 "is_active": a.is_active,
                 "sort_order": a.sort_order,
             }

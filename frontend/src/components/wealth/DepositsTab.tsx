@@ -135,6 +135,78 @@ export function DepositsTab({
     })
   }, [deposits, statusFilter, currencyFilter, bankFilter])
 
+  const isFiltered = currencyFilter !== 'all' || bankFilter !== 'all' || statusFilter !== 'active'
+
+  const filteredStats = useMemo(() => {
+    let totalValTwd = 0
+    let twdVal = 0
+    let fxValTwd = 0
+    let totalCostTwd = 0
+    let totalFxPnlTwd = 0
+    let estAnnualIntTwd = 0
+    let earnedIntTwd = 0
+    let activeCnt = 0
+    let redeemedCnt = 0
+    let maturingSoonCnt = 0
+    let weightedRateNum = 0
+    let singleCurrencyPrincipal = 0
+
+    for (const d of filtered) {
+      totalValTwd += d.current_value_twd
+      totalCostTwd += d.cost_twd
+      if (d.currency !== 'TWD') {
+        totalFxPnlTwd += d.fx_pnl_twd
+      }
+      if (d.currency === 'TWD') twdVal += d.current_value_twd
+      else fxValTwd += d.current_value_twd
+
+      if (d.status === 'active') {
+        activeCnt += 1
+        estAnnualIntTwd += d.est_annual_interest_twd
+        weightedRateNum += d.current_value_twd * d.annual_rate
+        if (d.is_maturing_soon) maturingSoonCnt += 1
+      } else {
+        redeemedCnt += 1
+        earnedIntTwd += d.interest_earned * (d.redeem_fx_rate || d.current_fx_rate)
+      }
+
+      if (currencyFilter !== 'all') {
+        singleCurrencyPrincipal += d.principal
+      }
+    }
+
+    const activeValForRate = filtered
+      .filter((d) => d.status === 'active')
+      .reduce((s, d) => s + d.current_value_twd, 0)
+    const weightedAvgRate = activeValForRate > 0 ? weightedRateNum / activeValForRate : 0
+
+    const parts: string[] = []
+    if (currencyFilter !== 'all') {
+      const c = currencies.find((x) => x.code === currencyFilter)
+      parts.push(c ? `${c.code} ${c.label}` : currencyFilter)
+    }
+    if (bankFilter !== 'all') parts.push(bankFilter)
+    if (statusFilter === 'redeemed') parts.push('已解約/續存')
+    else if (statusFilter === 'all') parts.push('全部狀態')
+
+    return {
+      filterLabel: parts.join(' · '),
+      count: filtered.length,
+      activeCnt,
+      redeemedCnt,
+      maturingSoonCnt,
+      totalValTwd,
+      twdVal,
+      fxValTwd,
+      totalCostTwd,
+      totalFxPnlTwd,
+      estAnnualIntTwd,
+      earnedIntTwd,
+      weightedAvgRate,
+      singleCurrencyPrincipal,
+    }
+  }, [filtered, currencyFilter, bankFilter, statusFilter, currencies])
+
   const addMonthsToDate = (isoDate: string, months: number) => {
     if (!isoDate || !months) return ''
     const [y, m, d] = isoDate.split('-').map(Number)
@@ -374,61 +446,121 @@ export function DepositsTab({
 
   return (
     <div className="space-y-4 p-5">
-      {/* Top Deposit KPI Strip */}
+      {/* Top Deposit KPI Strip (dynamically linked to currency/bank/status filters!) */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
-          <div className="text-[11px] font-medium text-slate-500">計息中定存總額 (折合台幣)</div>
+        <div
+          className={`rounded-xl border p-3.5 transition ${
+            isFiltered ? 'border-indigo-200 bg-indigo-50/40' : 'border-slate-200 bg-slate-50/70'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-slate-500">
+            <span>
+              {statusFilter === 'redeemed' ? '已解約定存總額' : '定存總額 (折合台幣)'}
+            </span>
+            {isFiltered && filteredStats.filterLabel && (
+              <span className="truncate rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                {filteredStats.filterLabel}
+              </span>
+            )}
+          </div>
           <div className="mt-1 text-xl font-bold text-slate-900 tabular-nums">
-            {fmtMoney(summary?.total_active_twd)}
+            {fmtMoney(filteredStats.totalValTwd)}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">
-            台幣 {fmtMoney(summary?.twd_active_total)} · 外幣 {fmtMoney(summary?.fx_active_total_twd)}
+          <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+            {currencyFilter !== 'all' && currencyFilter !== 'TWD' ? (
+              <>
+                原幣合計 {fmtMoney(filteredStats.singleCurrencyPrincipal, currencyFilter, symbolMap)}
+                {' · '}全計息 {fmtMoney(summary?.total_active_twd)}
+              </>
+            ) : isFiltered ? (
+              <>
+                佔全部計息定存{' '}
+                {summary?.total_active_twd
+                  ? `${((filteredStats.totalValTwd / summary.total_active_twd) * 100).toFixed(1)}%`
+                  : '0%'}
+                {' · '}全計息 {fmtMoney(summary?.total_active_twd)}
+              </>
+            ) : (
+              <>
+                台幣 {fmtMoney(filteredStats.twdVal)} · 外幣 {fmtMoney(filteredStats.fxValTwd)}
+              </>
+            )}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
-          <div className="text-[11px] font-medium text-slate-500">預估年領利息 (依現行利率)</div>
+        <div
+          className={`rounded-xl border p-3.5 transition ${
+            isFiltered ? 'border-indigo-200 bg-indigo-50/40' : 'border-slate-200 bg-slate-50/70'
+          }`}
+        >
+          <div className="text-[11px] font-medium text-slate-500">
+            {statusFilter === 'redeemed' ? '篩選區間實領利息' : '預估年領利息 (依現行利率)'}
+          </div>
           <div className="mt-1 text-xl font-bold text-emerald-700 tabular-nums">
-            {fmtMoney(summary?.est_annual_interest_twd)}
+            {fmtMoney(
+              statusFilter === 'redeemed' ? filteredStats.earnedIntTwd : filteredStats.estAnnualIntTwd,
+            )}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">
-            平均每月約 {fmtMoney((summary?.est_annual_interest_twd ?? 0) / 12)}
+          <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+            {statusFilter === 'redeemed' ? (
+              '依贖回匯率折合台幣'
+            ) : (
+              <>
+                平均每月約 {fmtMoney(filteredStats.estAnnualIntTwd / 12)} · 均利率{' '}
+                {filteredStats.weightedAvgRate.toFixed(2)}%
+              </>
+            )}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+        <div
+          className={`rounded-xl border p-3.5 transition ${
+            isFiltered ? 'border-indigo-200 bg-indigo-50/40' : 'border-slate-200 bg-slate-50/70'
+          }`}
+        >
           <div className="text-[11px] font-medium text-slate-500">外幣存單匯差損益 (即時試算)</div>
           <div
             className={`mt-1 text-xl font-bold tabular-nums ${
-              (summary?.total_active_fx_pnl_twd ?? 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'
+              currencyFilter === 'TWD'
+                ? 'text-slate-400'
+                : filteredStats.totalFxPnlTwd >= 0
+                  ? 'text-emerald-600'
+                  : 'text-rose-600'
             }`}
           >
-            {(summary?.total_active_fx_pnl_twd ?? 0) >= 0 ? '+' : ''}
-            {fmtMoney(summary?.total_active_fx_pnl_twd)}
+            {currencyFilter === 'TWD'
+              ? '—'
+              : `${filteredStats.totalFxPnlTwd >= 0 ? '+' : ''}${fmtMoney(filteredStats.totalFxPnlTwd)}`}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">
-            原始成本 {fmtMoney(summary?.total_active_cost_twd)}
+          <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+            篩選原始成本 {fmtMoney(filteredStats.totalCostTwd)}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+        <div
+          className={`rounded-xl border p-3.5 transition ${
+            isFiltered ? 'border-indigo-200 bg-indigo-50/40' : 'border-slate-200 bg-slate-50/70'
+          }`}
+        >
           <div className="text-[11px] font-medium text-slate-500">存單數量與到期提醒</div>
           <div className="mt-1 flex items-baseline gap-2">
             <span className="text-xl font-bold text-slate-900 tabular-nums">
-              {summary?.active_count ?? 0} 張
+              {filteredStats.count} 張
             </span>
             <span className="text-xs text-slate-400">
-              計息中 / {summary?.redeemed_count ?? 0} 已結清
+              {isFiltered
+                ? `計息 ${filteredStats.activeCnt} / 結清 ${filteredStats.redeemedCnt}`
+                : `計息中 / ${summary?.redeemed_count ?? 0} 已結清`}
             </span>
           </div>
           <div className="mt-0.5 text-[11px]">
-            {(summary?.maturing_soon_count ?? 0) > 0 ? (
+            {filteredStats.maturingSoonCnt > 0 ? (
               <span className="inline-flex items-center gap-1 font-semibold text-amber-700">
                 <AlertTriangle className="h-3 w-3" />
-                {summary?.maturing_soon_count} 張將於 30 天內到期
+                {filteredStats.maturingSoonCnt} 張將於 30 天內到期
               </span>
             ) : (
-              <span className="text-slate-400">近期無 30 天內到期存單</span>
+              <span className="text-slate-400">此篩選下無 30 天內到期存單</span>
             )}
           </div>
         </div>
@@ -683,6 +815,52 @@ export function DepositsTab({
               </tr>
             )}
           </tbody>
+          {filtered.length > 0 && (
+            <tfoot className="border-t-2 border-slate-200 bg-slate-50/90 font-semibold text-slate-800">
+              <tr>
+                <td className="py-2.5 pr-3">
+                  篩選小計（共 {filteredStats.count} 張
+                  {filteredStats.filterLabel ? ` · ${filteredStats.filterLabel}` : ''}）
+                </td>
+                <td className="py-2.5 pr-3 text-right tabular-nums">
+                  {currencyFilter !== 'all'
+                    ? fmtMoney(filteredStats.singleCurrencyPrincipal, currencyFilter, symbolMap)
+                    : '—'}
+                </td>
+                <td className="py-2.5 pr-3 text-right text-teal-700 tabular-nums">
+                  {filteredStats.activeCnt > 0 ? `${filteredStats.weightedAvgRate.toFixed(2)}%` : '—'}
+                </td>
+                <td className="py-2.5 pr-3 text-[11px] font-normal text-slate-400">加權平均利率</td>
+                <td className="py-2.5 pr-3 text-right text-slate-600 tabular-nums">
+                  {fmtMoney(filteredStats.totalCostTwd)}
+                </td>
+                <td className="py-2.5 pr-3 text-right font-bold text-indigo-900 tabular-nums">
+                  {fmtMoney(filteredStats.totalValTwd)}
+                </td>
+                <td
+                  className={`py-2.5 pr-3 text-right tabular-nums ${
+                    currencyFilter === 'TWD'
+                      ? 'text-slate-400'
+                      : filteredStats.totalFxPnlTwd >= 0
+                        ? 'text-emerald-600'
+                        : 'text-rose-600'
+                  }`}
+                >
+                  {currencyFilter === 'TWD'
+                    ? '—'
+                    : `${filteredStats.totalFxPnlTwd >= 0 ? '+' : ''}${fmtMoney(filteredStats.totalFxPnlTwd)}`}
+                </td>
+                <td className="py-2.5 pr-3 text-right text-emerald-700 tabular-nums">
+                  {fmtMoney(
+                    statusFilter === 'redeemed'
+                      ? filteredStats.earnedIntTwd
+                      : filteredStats.estAnnualIntTwd,
+                  )}
+                </td>
+                <td className="py-2.5 text-right" />
+              </tr>
+            </tfoot>
+          )}
         </table>
       </div>
 

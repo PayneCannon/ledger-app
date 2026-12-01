@@ -6,7 +6,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
-from app.models import Account, AdvanceItem, Category, Transaction
+from app.models import Account, AdvanceItem, AdvanceSettlement, Category, Transaction
 from app.schemas import BatchReconcileRequest, TransactionCreate, TransactionUpdate
 
 router = APIRouter(prefix="/api/transactions", tags=["transactions"])
@@ -345,12 +345,54 @@ def delete_transaction(tx_id: int, db: Session = Depends(get_db)):
     tx = db.get(Transaction, tx_id)
     if not tx:
         raise HTTPException(status_code=404, detail="找不到交易紀錄")
-    # Check if linked to advance items
+    # Check if linked to advance items (as source advance_out / advance_reimburse tx)
     linked_adv = list(db.scalars(select(AdvanceItem).where(AdvanceItem.source_tx_id == tx_id)).all())
     for item in linked_adv:
-        if item.settled_amount > 0:
-            raise HTTPException(status_code=400, detail="此交易已有核銷紀錄，請先至代墊看板處理")
+        has_settlements = (
+            item.settled_amount > 0.01
+            or db.scalar(
+                select(AdvanceSettlement.id)
+                .where(AdvanceSettlement.advance_item_id == item.id)
+                .limit(1)
+            )
+            is not None
+        )
+        if has_settlements:
+            raise HTTPException(
+                status_code=400,
+                detail="此交易已有核銷紀錄，請先刪除對應的「代墊收回」交易還原核銷後再刪除",
+            )
         db.delete(item)
+
+    # Check if linked to advance settlements (as advance_settle tx)
+    linked_settlements = list(
+        db.scalars(select(AdvanceSettlement).where(AdvanceSettlement.settlement_tx_id == tx_id)).all()
+    )
+    reverted_advances = 0
+    if linked_settlements:
+        affected_item_ids = {s.advance_item_id for s in linked_settlements}
+        for s in linked_settlements:
+            db.delete(s)
+        db.flush()
+        for adv_id in affected_item_ids:
+            adv_item = db.get(AdvanceItem, adv_id)
+            if not adv_item:
+                continue
+            remaining_settled = db.scalar(
+                select(func.coalesce(func.sum(AdvanceSettlement.amount), 0.0)).where(
+                    AdvanceSettlement.advance_item_id == adv_id
+                )
+            )
+            adv_item.settled_amount = round(float(remaining_settled or 0.0), 2)
+            if adv_item.settled_amount <= 0.01:
+                adv_item.settled_amount = 0.0
+                adv_item.status = "open"
+            elif (adv_item.amount - adv_item.settled_amount) <= 0.01:
+                adv_item.status = "settled"
+            else:
+                adv_item.status = "partial"
+            reverted_advances += 1
+
     db.delete(tx)
     db.commit()
-    return {"deleted": tx_id}
+    return {"deleted": tx_id, "reverted_advances": reverted_advances}

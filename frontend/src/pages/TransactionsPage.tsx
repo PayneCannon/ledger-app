@@ -129,19 +129,80 @@ export function TransactionsPage({
   }
 
   const toggleReconcileSingle = async (tx: Transaction) => {
-    await api.updateTransaction(tx.id, { is_reconciled: !tx.is_reconciled })
-    onDataChanged()
+    const nextFlag = !tx.is_reconciled
+    // Optimistically update in place so checkmark & summary react instantly with zero scroll jump
+    setResp((prev) => {
+      if (!prev) return prev
+      const deltaCount = nextFlag ? 1 : -1
+      const expDelta = tx.tx_type === 'expense' ? (nextFlag ? tx.amount : -tx.amount) : 0
+      return {
+        ...prev,
+        items: prev.items.map((item) =>
+          item.id === tx.id ? { ...item, is_reconciled: nextFlag } : item,
+        ),
+        summary: {
+          ...prev.summary,
+          reconciled_count: Math.max(0, prev.summary.reconciled_count + deltaCount),
+          reconciled_expense_sum: Math.round((prev.summary.reconciled_expense_sum + expDelta) * 100) / 100,
+          unreconciled_expense_sum: Math.round((prev.summary.unreconciled_expense_sum - expDelta) * 100) / 100,
+        },
+      }
+    })
+    try {
+      await api.updateTransaction(tx.id, { is_reconciled: nextFlag })
+      onDataChanged()
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '更新核對狀態失敗')
+      onDataChanged()
+    }
   }
 
   const handleBatchReconcile = async (flag: boolean) => {
     if (selectedIds.length === 0) return
-    await api.batchReconcile(selectedIds, flag)
-    setSelectedIds([])
-    onDataChanged()
+    const idSet = new Set(selectedIds)
+    setResp((prev) => {
+      if (!prev) return prev
+      let deltaCount = 0
+      let expDelta = 0
+      const nextItems = prev.items.map((item) => {
+        if (!idSet.has(item.id) || item.is_reconciled === flag) return item
+        deltaCount += flag ? 1 : -1
+        if (item.tx_type === 'expense') expDelta += flag ? item.amount : -item.amount
+        return { ...item, is_reconciled: flag }
+      })
+      return {
+        ...prev,
+        items: nextItems,
+        summary: {
+          ...prev.summary,
+          reconciled_count: Math.max(0, prev.summary.reconciled_count + deltaCount),
+          reconciled_expense_sum: Math.round((prev.summary.reconciled_expense_sum + expDelta) * 100) / 100,
+          unreconciled_expense_sum: Math.round((prev.summary.unreconciled_expense_sum - expDelta) * 100) / 100,
+        },
+      }
+    })
+    try {
+      await api.batchReconcile(selectedIds, flag)
+      setSelectedIds([])
+      onDataChanged()
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '批次核對失敗')
+      onDataChanged()
+    }
   }
 
   const handleDelete = async (tx: Transaction) => {
-    if (!confirm(`確定刪除這筆紀錄？（${tx.occurred_at.slice(0, 10)} ${fmtMoney(tx.amount, tx.currency)}）`)) {
+    const extraHint =
+      tx.tx_type === 'advance_settle'
+        ? '\n\n若此筆為代墊核銷入帳，刪除後對應的代墊項目將自動還原為「未收回」狀態。'
+        : tx.tx_type === 'advance_out' || tx.tx_type === 'advance_reimburse'
+          ? '\n\n若此筆代墊尚未核銷，將同步刪除「代墊款追蹤看板」中的對應項目。'
+          : ''
+    if (
+      !confirm(
+        `確定刪除這筆紀錄？（${tx.occurred_at.slice(0, 10)} ${fmtMoney(tx.amount, tx.currency)}）${extraHint}`,
+      )
+    ) {
       return
     }
     try {
@@ -458,23 +519,22 @@ export function TransactionsPage({
                 <th className="px-3 py-3 text-right font-medium">操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading && (
+            <tbody className={`divide-y divide-slate-100 transition-opacity ${loading && resp ? 'opacity-80' : ''}`}>
+              {loading && !resp && (
                 <tr>
                   <td colSpan={9} className="py-10 text-center text-sm text-slate-400">
                     載入中...
                   </td>
                 </tr>
               )}
-              {!loading && (resp?.items ?? []).length === 0 && (
+              {(!loading || resp) && (resp?.items ?? []).length === 0 && (
                 <tr>
                   <td colSpan={9} className="py-10 text-center text-sm text-slate-400">
                     找不到符合條件的交易紀錄
                   </td>
                 </tr>
               )}
-              {!loading &&
-                (resp?.items ?? []).map((tx) => {
+              {(resp?.items ?? []).map((tx) => {
                   const badge = TX_TYPE_LABELS[tx.tx_type] ?? {
                     label: tx.tx_type,
                     color: 'bg-slate-100 text-slate-700 border-slate-200',

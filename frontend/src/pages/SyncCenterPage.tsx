@@ -542,9 +542,6 @@ export function SyncCenterPage({
         </div>
       </div>
 
-      {/* Paper Invoice Lottery Center */}
-      <InvoiceLotteryPanel refreshKey={refreshKey} onToast={showToast} />
-
       {/* Card 3: GAS + Telegram Sync Configuration */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
@@ -767,6 +764,9 @@ export function SyncCenterPage({
           </table>
         </div>
       </div>
+
+      {/* Card 5: Paper Invoice Lottery Center (moved to bottom due to bi-monthly usage) */}
+      <InvoiceLotteryPanel refreshKey={refreshKey} onToast={showToast} />
     </div>
   )
 }

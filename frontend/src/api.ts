@@ -108,6 +108,34 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  reconcileAccount: (accountId: number, body: { is_reconciled: boolean; up_to_date?: string }) =>
+    request<{
+      account_id: number
+      account_name: string
+      is_reconciled: boolean
+      updated_count: number
+      up_to_date: string
+      message: string
+    }>(`/api/accounts/${accountId}/reconcile`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  batchReconcileAccounts: (body: {
+    account_ids: number[]
+    is_reconciled: boolean
+    up_to_date?: string
+  }) =>
+    request<{
+      updated_count: number
+      account_count: number
+      is_reconciled: boolean
+      up_to_date: string
+    }>('/api/accounts/reconcile/batch', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
   getCategories: () => request<{ items: Category[] }>('/api/categories'),
 
   createCategory: (body: {
@@ -161,7 +189,9 @@ export const api = {
     request(`/api/transactions/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
 
   deleteTransaction: (id: number) =>
-    request(`/api/transactions/${id}`, { method: 'DELETE' }),
+    request<{ deleted: number; reverted_advances?: number }>(`/api/transactions/${id}`, {
+      method: 'DELETE',
+    }),
 
   batchReconcile: (transaction_ids: number[], is_reconciled: boolean) =>
     request('/api/transactions/reconcile/batch', {
@@ -198,8 +228,11 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  deleteAdvance: (id: number) =>
-    request(`/api/advances/${id}`, { method: 'DELETE' }),
+  deleteAdvance: (id: number, deleteLinkedTx = true) =>
+    request<{ deleted: number; deleted_source_tx_id: number | null }>(
+      `/api/advances/${id}${toQuery({ delete_linked_tx: deleteLinkedTx })}`,
+      { method: 'DELETE' },
+    ),
 
   importSuishouji: (file: File) => {
     const fd = new FormData()

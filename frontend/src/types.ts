@@ -8,6 +8,8 @@ export interface Account {
   current_balance: number
   tx_count_since_baseline: number
   total_tx_count: number
+  tx_count_up_to_today?: number
+  unreconciled_count?: number
   is_active: boolean
   sort_order: number
 }
@@ -497,6 +499,8 @@ export interface DepositSummary {
   active_count: number
   redeemed_count: number
   maturing_soon_count: number
+  maturing_90d_count?: number
+  maturing_90d_principal_twd?: number
   twd_active_total: number
   fx_active_total_twd: number
   total_active_twd: number
@@ -579,6 +583,18 @@ export interface WealthSnapshotItem {
   note: string
 }
 
+export interface CashflowCalendarMonth {
+  month: string
+  label: string
+  deposit_interest_twd: number
+  est_dividend_twd: number
+  total_passive_twd: number
+  maturing_principal_twd: number
+  maturing_count: number
+  maturing_items: string[]
+  dividend_items: string[]
+}
+
 export interface WealthOverview {
   kpis: {
     total_assets_twd: number
@@ -586,6 +602,7 @@ export interface WealthOverview {
     net_worth_twd: number
     twd_cash_bank: number
     fx_cash_bank_twd: number
+    liquid_cash_total_twd?: number
     advances_receivable_twd: number
     portfolio_market_twd: number
     portfolio_cost_twd: number
@@ -595,6 +612,8 @@ export interface WealthOverview {
     deposits_twd_active: number
     deposits_fx_active_twd: number
     deposits_est_annual_interest_twd: number
+    maturing_90d_count?: number
+    maturing_90d_principal_twd?: number
     credit_card_debt_twd: number
     loan_remaining_total: number
     avg_monthly_expense_twd: number
@@ -604,6 +623,11 @@ export interface WealthOverview {
     portfolio_passive_this_year_twd: number
     est_annual_passive_twd: number
     est_monthly_passive_twd: number
+    essential_coverage_pct?: number
+    actual_coverage_pct?: number
+    earning_assets_twd?: number
+    idle_cash_twd?: number
+    earning_asset_ratio_pct?: number
   }
   fx_rates: Record<string, number>
   strategies: WealthStrategyConfig[]
@@ -612,6 +636,7 @@ export interface WealthOverview {
   realized_summary: RealizedSummary
   realized_events: RealizedEventItem[]
   cash_income_events: CashIncomeEventItem[]
+  cashflow_calendar?: CashflowCalendarMonth[]
   deposits: TermDepositItem[]
   deposit_summary: DepositSummary
   recurring_expenses: RecurringExpenseItem[]

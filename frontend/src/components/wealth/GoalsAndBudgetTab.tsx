@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import {
+  Activity,
   Calculator,
   CalendarClock,
   CheckCircle2,
@@ -10,17 +11,23 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import type * as echarts from 'echarts'
 import { api, fmtMoney } from '../../api'
+import { EChartBox } from '../EChartBox'
 import type {
+  CashflowCalendarMonth,
   FinancialMilestoneItem,
   RecurringExpenseItem,
   RecurringSummary,
+  WealthOverview,
 } from '../../types'
 
 interface GoalsAndBudgetTabProps {
   recurringExpenses: RecurringExpenseItem[]
   recurringSummary: RecurringSummary | null
   milestones: FinancialMilestoneItem[]
+  cashflowCalendar: CashflowCalendarMonth[]
+  kpis: WealthOverview['kpis'] | null
   netWorthTwd: number
   estMonthlyPassiveTwd: number
   onSaved: (msg: string) => void
@@ -38,10 +45,111 @@ export function GoalsAndBudgetTab({
   recurringExpenses,
   recurringSummary,
   milestones,
+  cashflowCalendar,
+  kpis,
   netWorthTwd,
   estMonthlyPassiveTwd,
   onSaved,
 }: GoalsAndBudgetTabProps) {
+  const calendarChartOption = useMemo<echarts.EChartsOption>(() => {
+    const rows = cashflowCalendar ?? []
+    return {
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        formatter: (params: unknown) => {
+          const list = Array.isArray(params) ? params : []
+          if (list.length === 0) return ''
+          const idx = (list[0] as { dataIndex?: number }).dataIndex ?? 0
+          const row = rows[idx]
+          if (!row) return ''
+          const lines = [
+            `<div style="font-weight:700;margin-bottom:4px">${row.month} 預估現金流</div>`,
+            `定存領息：<b>NT$${Math.round(row.deposit_interest_twd).toLocaleString()}</b>`,
+            `預估股息：<b>NT$${Math.round(row.est_dividend_twd).toLocaleString()}</b>`,
+            `合計被動：<b>NT$${Math.round(row.total_passive_twd).toLocaleString()}</b>`,
+          ]
+          if (row.maturing_principal_twd > 0) {
+            lines.push(
+              `<div style="margin-top:4px;border-top:1px solid #e2e8f0;padding-top:4px">到期定存本金 (${row.maturing_count}張)：<b>NT$${Math.round(row.maturing_principal_twd).toLocaleString()}</b></div>`,
+            )
+          }
+          if (row.dividend_items.length > 0) {
+            lines.push(`<div style="color:#475569;font-size:11px">配息預估：${row.dividend_items.join('、')}</div>`)
+          }
+          return lines.join('<br/>')
+        },
+      },
+      legend: { top: 0, data: ['定存到期息', '預估股息', '到期定存本金(右軸)'] },
+      grid: { left: 56, right: 64, top: 38, bottom: 28 },
+      xAxis: {
+        type: 'category',
+        data: rows.map((r) => r.label),
+        axisLabel: { color: '#64748b', fontSize: 11 },
+      },
+      yAxis: [
+        {
+          type: 'value',
+          name: '息收(元)',
+          nameTextStyle: { color: '#64748b', fontSize: 10 },
+          splitLine: { lineStyle: { color: '#f1f5f9' } },
+          axisLabel: {
+            color: '#64748b',
+            fontSize: 10,
+            formatter: (v: number) => (v >= 10000 ? `${(v / 10000).toFixed(1)}萬` : String(v)),
+          },
+        },
+        {
+          type: 'value',
+          name: '到期本金',
+          nameTextStyle: { color: '#d97706', fontSize: 10 },
+          splitLine: { show: false },
+          axisLabel: {
+            color: '#d97706',
+            fontSize: 10,
+            formatter: (v: number) => (v >= 10000 ? `${(v / 10000).toFixed(0)}萬` : String(v)),
+          },
+        },
+      ],
+      series: [
+        {
+          name: '定存到期息',
+          type: 'bar',
+          stack: 'passive',
+          barMaxWidth: 26,
+          itemStyle: { color: '#10b981', borderRadius: [0, 0, 0, 0] },
+          data: rows.map((r) => r.deposit_interest_twd),
+        },
+        {
+          name: '預估股息',
+          type: 'bar',
+          stack: 'passive',
+          barMaxWidth: 26,
+          itemStyle: { color: '#4f46e5', borderRadius: [4, 4, 0, 0] },
+          data: rows.map((r) => r.est_dividend_twd),
+        },
+        {
+          name: '到期定存本金(右軸)',
+          type: 'line',
+          yAxisIndex: 1,
+          smooth: false,
+          symbol: 'circle',
+          symbolSize: 7,
+          lineStyle: { color: '#f59e0b', width: 2, type: 'dashed' },
+          itemStyle: { color: '#f59e0b' },
+          data: rows.map((r) => r.maturing_principal_twd),
+        },
+      ],
+    }
+  }, [cashflowCalendar])
+
+  const calTotals = useMemo(() => {
+    const depInt = cashflowCalendar.reduce((s, r) => s + r.deposit_interest_twd, 0)
+    const divEst = cashflowCalendar.reduce((s, r) => s + r.est_dividend_twd, 0)
+    const matPrin = cashflowCalendar.reduce((s, r) => s + r.maturing_principal_twd, 0)
+    const matCnt = cashflowCalendar.reduce((s, r) => s + r.maturing_count, 0)
+    return { depInt, divEst, totalPassive: depInt + divEst, matPrin, matCnt }
+  }, [cashflowCalendar])
   // Interactive Retirement & Dividend Planner (from 養老思考)
   const [monthlyNeed, setMonthlyNeed] = useState('15000')
   const [divPerShareMonthly, setDivPerShareMonthly] = useState('0.1')
@@ -201,6 +309,98 @@ export function GoalsAndBudgetTab({
 
   return (
     <div className="space-y-6 p-5">
+      {/* Section 0: Cash-Flow Health & Rolling 12-Month Passive Cashflow Calendar */}
+      <div className="rounded-2xl border border-emerald-200/80 bg-white p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-600 text-white">
+              <Activity className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                被動現金流健康度 ＆ 未來 12 個月領息／定存到期日曆
+              </h3>
+              <p className="text-xs text-slate-500">
+                檢視被動收入對生活費的覆蓋比例、生息資產效率，以及每月預計回流的定存息、股息與到期本金
+              </p>
+            </div>
+          </div>
+          <div className="text-xs text-slate-500 tabular-nums">
+            未來 12 月預估息收 <b className="text-emerald-700">{fmtMoney(calTotals.totalPassive)}</b>
+            {calTotals.matCnt > 0 && (
+              <>
+                {' '}· 到期定存 <b className="text-amber-700">{calTotals.matCnt} 張 ({fmtMoney(calTotals.matPrin)})</b>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* 3 Cashflow Health KPI Cards */}
+        <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3 text-xs">
+          <div className="rounded-xl border border-emerald-100 bg-emerald-50/40 p-3.5">
+            <div className="flex items-center justify-between text-[11px] font-medium text-emerald-800">
+              <span>基本必要開銷覆蓋率</span>
+              <span className="text-base font-bold tabular-nums">
+                {(kpis?.essential_coverage_pct ?? 0).toFixed(1)}%
+              </span>
+            </div>
+            <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-emerald-100">
+              <div
+                className="h-full rounded-full bg-emerald-500"
+                style={{ width: `${Math.min(100, kpis?.essential_coverage_pct ?? 0)}%` }}
+              />
+            </div>
+            <div className="mt-1.5 text-[11px] text-slate-600 tabular-nums">
+              預估月被動 {fmtMoney(estMonthlyPassiveTwd)} ÷ 月必要開支 {fmtMoney(recurringSummary?.monthly_essential_twd)}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-indigo-100 bg-indigo-50/40 p-3.5">
+            <div className="flex items-center justify-between text-[11px] font-medium text-indigo-800">
+              <span>真實月均花費覆蓋率</span>
+              <span className="text-base font-bold tabular-nums">
+                {(kpis?.actual_coverage_pct ?? 0).toFixed(1)}%
+              </span>
+            </div>
+            <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-indigo-100">
+              <div
+                className="h-full rounded-full bg-indigo-500"
+                style={{ width: `${Math.min(100, kpis?.actual_coverage_pct ?? 0)}%` }}
+              />
+            </div>
+            <div className="mt-1.5 text-[11px] text-slate-600 tabular-nums">
+              預估月被動 {fmtMoney(estMonthlyPassiveTwd)} ÷ 近一年月均實支 {fmtMoney(kpis?.avg_monthly_expense_twd)}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
+              <span>生息／成長資產效率</span>
+              <span className="text-base font-bold text-slate-900 tabular-nums">
+                {(kpis?.earning_asset_ratio_pct ?? 0).toFixed(1)}%
+              </span>
+            </div>
+            <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+              <div
+                className="h-full rounded-full bg-teal-500"
+                style={{ width: `${Math.min(100, kpis?.earning_asset_ratio_pct ?? 0)}%` }}
+              />
+            </div>
+            <div className="mt-1.5 text-[11px] text-slate-600 tabular-nums">
+              活存與現鈔緩衝 {fmtMoney(kpis?.idle_cash_twd)}
+              {(kpis?.maturing_90d_count ?? 0) > 0 && (
+                <> · 近90天到期 {fmtMoney(kpis?.maturing_90d_principal_twd)}</>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* 12-Month Projected Cashflow Chart */}
+        <div className="mt-4">
+          <EChartBox option={calendarChartOption} height={250} />
+        </div>
+      </div>
+
       {/* Section 1: Interactive Retirement & Dividend Planner (養老思考) */}
       <div className="rounded-2xl border border-indigo-200/80 bg-gradient-to-br from-indigo-50/60 via-white to-emerald-50/40 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">

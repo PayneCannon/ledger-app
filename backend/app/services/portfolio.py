@@ -521,6 +521,8 @@ def compute_term_deposits(
     active_count = 0
     redeemed_count = 0
     maturing_soon_count = 0
+    maturing_90d_count = 0
+    maturing_90d_principal_twd = 0.0
     redeemed_interest_this_year_twd = 0.0
     linked_interest_tx_ids: set[int] = set()
 
@@ -543,6 +545,9 @@ def compute_term_deposits(
             est_annual_interest_total_twd += est_int_twd
             if maturing_soon:
                 maturing_soon_count += 1
+            if days_left is not None and 0 <= days_left <= 90:
+                maturing_90d_count += 1
+                maturing_90d_principal_twd += current_val_twd
             if cur == "TWD":
                 twd_active_total += current_val_twd
             else:
@@ -600,6 +605,8 @@ def compute_term_deposits(
         "active_count": active_count,
         "redeemed_count": redeemed_count,
         "maturing_soon_count": maturing_soon_count,
+        "maturing_90d_count": maturing_90d_count,
+        "maturing_90d_principal_twd": round(maturing_90d_principal_twd, 2),
         "twd_active_total": round(twd_active_total, 2),
         "fx_active_total_twd": round(fx_active_total_twd, 2),
         "total_active_twd": round(twd_active_total + fx_active_total_twd, 2),
@@ -735,6 +742,86 @@ def compute_monthly_loan_payment(principal: float, annual_rate_pct: float, total
     return round(principal * (r * factor) / (factor - 1), 2)
 
 
+def compute_cashflow_calendar(
+    deposits: list[dict[str, Any]],
+    positions: list[dict[str, Any]],
+    cash_income_events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build a rolling 12-month projected passive cashflow calendar (CD interest/maturities + trailing dividend cadence)."""
+    today = date.today()
+    months: list[dict[str, Any]] = []
+    month_map: dict[str, dict[str, Any]] = {}
+    cal_month_to_key: dict[int, str] = {}
+
+    for offset in range(12):
+        y = today.year + (today.month - 1 + offset) // 12
+        m = (today.month - 1 + offset) % 12 + 1
+        key = f"{y:04d}-{m:02d}"
+        entry = {
+            "month": key,
+            "label": f"{m}月" if y == today.year else f"{y % 100}/{m}月",
+            "deposit_interest_twd": 0.0,
+            "est_dividend_twd": 0.0,
+            "total_passive_twd": 0.0,
+            "maturing_principal_twd": 0.0,
+            "maturing_count": 0,
+            "maturing_items": [],
+            "dividend_items": [],
+        }
+        months.append(entry)
+        month_map[key] = entry
+        cal_month_to_key[m] = key
+
+    # 1. Active term deposits maturing in the 12-month window
+    for d in deposits:
+        if d["status"] != "active" or not d.get("maturity_date"):
+            continue
+        m_key = d["maturity_date"][:7]
+        if m_key not in month_map:
+            continue
+        term_m = d.get("term_months") or 12
+        term_interest_twd = round(d["est_annual_interest_twd"] * (term_m / 12.0), 2)
+        bucket = month_map[m_key]
+        bucket["deposit_interest_twd"] += term_interest_twd
+        bucket["maturing_principal_twd"] += d["current_value_twd"]
+        bucket["maturing_count"] += 1
+        bucket["maturing_items"].append(
+            f"{d['bank_name']} {d['name']} ({d['currency']} {d['principal']:,.0f})"
+        )
+
+    # 2. Trailing 12-month dividend cadence for currently open positions
+    open_asset_ids = {p["id"] for p in positions if p["status"] == "open" and not p["is_archived"]}
+    one_year_ago_str = date(today.year - 1, today.month, today.day).isoformat()
+    # Deduplicate by (asset_id, cal_month) taking the most recent year's payout for each month
+    latest_div_by_asset_month: dict[tuple[int, int], tuple[str, float, str]] = {}
+    for ev in cash_income_events:
+        if ev["trade_type"] != "dividend" or ev["asset_id"] not in open_asset_ids:
+            continue
+        if ev["trade_date"] < one_year_ago_str:
+            continue
+        cal_m = int(ev["trade_date"][5:7])
+        k = (ev["asset_id"], cal_m)
+        prev = latest_div_by_asset_month.get(k)
+        if prev is None or ev["trade_date"] >= prev[0]:
+            latest_div_by_asset_month[k] = (ev["trade_date"], float(ev["amount_twd"]), ev["symbol"])
+
+    for (_, cal_m), (_, amt_twd, sym) in latest_div_by_asset_month.items():
+        m_key = cal_month_to_key.get(cal_m)
+        if not m_key:
+            continue
+        bucket = month_map[m_key]
+        bucket["est_dividend_twd"] += amt_twd
+        bucket["dividend_items"].append(f"{sym} (~NT${amt_twd:,.0f})")
+
+    for b in months:
+        b["deposit_interest_twd"] = round(b["deposit_interest_twd"], 2)
+        b["est_dividend_twd"] = round(b["est_dividend_twd"], 2)
+        b["total_passive_twd"] = round(b["deposit_interest_twd"] + b["est_dividend_twd"], 2)
+        b["maturing_principal_twd"] = round(b["maturing_principal_twd"], 2)
+
+    return months
+
+
 def compute_wealth_overview(
     db: Session,
     price_overrides: Optional[dict[str, float]] = None,
@@ -837,7 +924,7 @@ def compute_wealth_overview(
     total_liabilities_twd = round(credit_card_debt_twd + loan_remaining_total, 2)
     net_worth_twd = round(total_assets_twd - total_liabilities_twd, 2)
 
-    # 6. Emergency Fund Months (based on trailing 12-month real TWD monthly average expense)
+    # 6. Emergency Fund Months (pure liquid TWD cash/bank/ewallet buffer without breaking CDs)
     today = date.today()
     one_year_ago = datetime(today.year - 1, today.month, today.day, 0, 0, 0)
     exp_rows = db.execute(
@@ -851,7 +938,7 @@ def compute_wealth_overview(
     ).all()
     trailing_12m_expense = sum(amt for amt, is_adv in exp_rows if not is_adv)
     avg_monthly_expense = round(trailing_12m_expense / 12.0, 2) if trailing_12m_expense > 0 else 0.0
-    emergency_cash_pool = max(0.0, twd_cash_bank + dep_summary["twd_active_total"] + by_class_twd["deposit"])
+    emergency_cash_pool = max(0.0, twd_cash_bank)
     emergency_months = (
         round(emergency_cash_pool / avg_monthly_expense, 1) if avg_monthly_expense > 0 else 0.0
     )
@@ -881,17 +968,15 @@ def compute_wealth_overview(
     )
     est_monthly_passive_twd = round(est_annual_passive_twd / 12.0, 2)
 
-    # 8. Allocation Breakdown (only positive slices for pie chart — dynamically includes bond/fund/other!)
+    # 8. Allocation Breakdown (separating FX Term Deposits vs FX Cash/Bank!)
     raw_alloc = [
         {"name": "台幣活存與現金", "value": round(max(0.0, twd_cash_bank), 2)},
         {"name": "台幣定存", "value": round(max(0.0, dep_summary["twd_active_total"] + by_class_twd["deposit"]), 2)},
         {"name": "股票 / ETF", "value": round(max(0.0, by_class_twd["stock"]), 2)},
         {"name": "債券", "value": round(max(0.0, by_class_twd["bond"]), 2)},
         {"name": "基金", "value": round(max(0.0, by_class_twd["fund"]), 2)},
-        {
-            "name": "外幣定存與部位",
-            "value": round(max(0.0, fx_cash_bank_twd + dep_summary["fx_active_total_twd"] + by_class_twd["fx"]), 2),
-        },
+        {"name": "外幣定存", "value": round(max(0.0, dep_summary["fx_active_total_twd"]), 2)},
+        {"name": "外幣現金與活存", "value": round(max(0.0, fx_cash_bank_twd + by_class_twd["fx"]), 2)},
         {"name": "黃金存摺", "value": round(max(0.0, by_class_twd["gold"]), 2)},
         {"name": "其他理財", "value": round(max(0.0, by_class_twd["other"]), 2)},
         {"name": "代墊應收款", "value": round(max(0.0, advances_receivable_twd), 2)},
@@ -931,11 +1016,28 @@ def compute_wealth_overview(
             }
         )
 
-    # 10. Recurring expenses, milestones & customizable wealth settings
+    # 10. Recurring expenses, milestones, cashflow health & customizable wealth settings
     recurring_items, recurring_summary = compute_recurring_expenses(db, fx_rates, trailing_12m_expense)
     milestones = compute_milestones(db, net_worth_twd, est_monthly_passive_twd)
+    cashflow_calendar = compute_cashflow_calendar(deposits, positions, pos_meta["cash_income_events"])
     strategies = get_wealth_strategies(db)
     currencies = get_wealth_currencies(db)
+
+    essential_monthly = recurring_summary["monthly_essential_twd"]
+    essential_coverage_pct = (
+        round((est_monthly_passive_twd / essential_monthly) * 100.0, 1) if essential_monthly > 0.01 else 0.0
+    )
+    actual_coverage_pct = (
+        round((est_monthly_passive_twd / avg_monthly_expense) * 100.0, 1) if avg_monthly_expense > 0.01 else 0.0
+    )
+    earning_assets_twd = round(
+        max(0.0, deposits_market_twd + by_class_twd["stock"] + by_class_twd["bond"] + by_class_twd["fund"] + by_class_twd["deposit"]),
+        2,
+    )
+    idle_cash_twd = round(max(0.0, twd_cash_bank + fx_cash_bank_twd + by_class_twd["fx"]), 2)
+    earning_asset_ratio_pct = (
+        round((earning_assets_twd / total_assets_twd) * 100.0, 1) if total_assets_twd > 0.01 else 0.0
+    )
 
     return {
         "kpis": {
@@ -944,6 +1046,7 @@ def compute_wealth_overview(
             "net_worth_twd": net_worth_twd,
             "twd_cash_bank": round(twd_cash_bank, 2),
             "fx_cash_bank_twd": round(fx_cash_bank_twd, 2),
+            "liquid_cash_total_twd": round(twd_cash_bank + fx_cash_bank_twd, 2),
             "advances_receivable_twd": round(advances_receivable_twd, 2),
             "portfolio_market_twd": round(portfolio_market_twd, 2),
             "portfolio_cost_twd": round(portfolio_cost_twd, 2),
@@ -953,6 +1056,8 @@ def compute_wealth_overview(
             "deposits_twd_active": dep_summary["twd_active_total"],
             "deposits_fx_active_twd": dep_summary["fx_active_total_twd"],
             "deposits_est_annual_interest_twd": dep_summary["est_annual_interest_twd"],
+            "maturing_90d_count": dep_summary["maturing_90d_count"],
+            "maturing_90d_principal_twd": dep_summary["maturing_90d_principal_twd"],
             "credit_card_debt_twd": round(credit_card_debt_twd, 2),
             "loan_remaining_total": round(loan_remaining_total, 2),
             "avg_monthly_expense_twd": avg_monthly_expense,
@@ -962,6 +1067,11 @@ def compute_wealth_overview(
             "portfolio_passive_this_year_twd": portfolio_passive_this_year,
             "est_annual_passive_twd": est_annual_passive_twd,
             "est_monthly_passive_twd": est_monthly_passive_twd,
+            "essential_coverage_pct": essential_coverage_pct,
+            "actual_coverage_pct": actual_coverage_pct,
+            "earning_assets_twd": earning_assets_twd,
+            "idle_cash_twd": idle_cash_twd,
+            "earning_asset_ratio_pct": earning_asset_ratio_pct,
         },
         "fx_rates": fx_rates,
         "strategies": strategies,
@@ -970,6 +1080,7 @@ def compute_wealth_overview(
         "realized_summary": pos_meta["realized_summary"],
         "realized_events": pos_meta["realized_events"],
         "cash_income_events": pos_meta["cash_income_events"],
+        "cashflow_calendar": cashflow_calendar,
         "deposits": deposits,
         "deposit_summary": {
             k: v for k, v in dep_summary.items() if k != "linked_interest_tx_ids"

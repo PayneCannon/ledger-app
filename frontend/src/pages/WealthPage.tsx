@@ -573,8 +573,8 @@ export function WealthPage({ accounts, refreshKey, onDataChanged }: WealthPagePr
             {loading ? '...' : fmtMoney(overview?.kpis.total_assets_twd)}
           </div>
           <div className="mt-1 text-[11px] text-slate-400">
-            股金 {fmtMoney(overview?.kpis.portfolio_market_twd)} · 定存{' '}
-            {fmtMoney(overview?.kpis.deposits_market_twd)}
+            活存現金 {fmtMoney((overview?.kpis.twd_cash_bank ?? 0) + (overview?.kpis.fx_cash_bank_twd ?? 0))} · 定存{' '}
+            {fmtMoney(overview?.kpis.deposits_market_twd)} · 投資 {fmtMoney(overview?.kpis.portfolio_market_twd)}
           </div>
         </div>
 
@@ -607,14 +607,14 @@ export function WealthPage({ accounts, refreshKey, onDataChanged }: WealthPagePr
 
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>緊急預備金可支撐</span>
+            <span>活存預備金可支撐</span>
             <Shield className="h-4 w-4 text-sky-500" />
           </div>
           <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
             {loading ? '...' : `${overview?.kpis.emergency_months ?? 0} 個月`}
           </div>
           <div className="mt-1 text-[11px] text-slate-400">
-            依近一年月均支出 {fmtMoney(overview?.kpis.avg_monthly_expense_twd)}
+            台幣活存現金 {fmtMoney(overview?.kpis.twd_cash_bank)}（月均支出 {fmtMoney(overview?.kpis.avg_monthly_expense_twd)}）
           </div>
         </div>
 
@@ -772,7 +772,7 @@ export function WealthPage({ accounts, refreshKey, onDataChanged }: WealthPagePr
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-5">
           <h3 className="text-base font-semibold text-slate-900">資產配置比例</h3>
-          <p className="text-xs text-slate-500">台幣活存、台幣定存、股票/ETF、外幣定存、黃金與代墊應收</p>
+          <p className="text-xs text-slate-500">台幣活存現金、台幣定存、外幣定存、外幣現鈔活存、理財項目與代墊</p>
           {(overview?.allocation ?? []).length > 0 ? (
             <EChartBox option={allocationOption} height={270} />
           ) : (
@@ -941,6 +941,8 @@ export function WealthPage({ accounts, refreshKey, onDataChanged }: WealthPagePr
             recurringExpenses={overview?.recurring_expenses ?? []}
             recurringSummary={overview?.recurring_summary ?? null}
             milestones={overview?.milestones ?? []}
+            cashflowCalendar={overview?.cashflow_calendar ?? []}
+            kpis={overview?.kpis ?? null}
             netWorthTwd={overview?.kpis.net_worth_twd ?? 0}
             estMonthlyPassiveTwd={overview?.kpis.est_monthly_passive_twd ?? 0}
             onSaved={(msg) => {

@@ -1,7 +1,9 @@
-from datetime import datetime
+from datetime import date, datetime
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from pydantic import BaseModel
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -152,4 +154,79 @@ def cash_count_reconcile(account_id: int, payload: CashCountRequest, db: Session
         "transaction_id": tx.id,
         "account": updated_acc,
         "message": f"已建立現金盤差紀錄（{diff:+,.0f}），帳戶餘額已對齊至 {actual_balance:,.0f}。",
+    }
+
+
+class AccountReconcileRequest(BaseModel):
+    is_reconciled: bool = True
+    up_to_date: Optional[date] = None
+
+
+class BatchAccountReconcileRequest(BaseModel):
+    account_ids: list[int]
+    is_reconciled: bool = True
+    up_to_date: Optional[date] = None
+
+
+@router.post("/reconcile/batch")
+def batch_reconcile_accounts(payload: BatchAccountReconcileRequest, db: Session = Depends(get_db)):
+    if not payload.account_ids:
+        return {"updated_count": 0, "account_count": 0, "is_reconciled": payload.is_reconciled}
+    cutoff = payload.up_to_date or date.today()
+    cutoff_dt = datetime(cutoff.year, cutoff.month, cutoff.day, 23, 59, 59)
+
+    rows = list(
+        db.scalars(
+            select(Transaction).where(
+                or_(
+                    Transaction.account_id.in_(payload.account_ids),
+                    Transaction.to_account_id.in_(payload.account_ids),
+                ),
+                Transaction.occurred_at <= cutoff_dt,
+                Transaction.is_reconciled.is_(not payload.is_reconciled),
+            )
+        ).all()
+    )
+    for tx in rows:
+        tx.is_reconciled = payload.is_reconciled
+    db.commit()
+    return {
+        "updated_count": len(rows),
+        "account_count": len(payload.account_ids),
+        "is_reconciled": payload.is_reconciled,
+        "up_to_date": cutoff.isoformat(),
+    }
+
+
+@router.post("/{account_id}/reconcile")
+def reconcile_account(account_id: int, payload: AccountReconcileRequest, db: Session = Depends(get_db)):
+    acc = db.get(Account, account_id)
+    if not acc:
+        raise HTTPException(status_code=404, detail="找不到帳戶")
+    cutoff = payload.up_to_date or date.today()
+    cutoff_dt = datetime(cutoff.year, cutoff.month, cutoff.day, 23, 59, 59)
+
+    rows = list(
+        db.scalars(
+            select(Transaction).where(
+                or_(Transaction.account_id == account_id, Transaction.to_account_id == account_id),
+                Transaction.occurred_at <= cutoff_dt,
+                Transaction.is_reconciled.is_(not payload.is_reconciled),
+            )
+        ).all()
+    )
+    for tx in rows:
+        tx.is_reconciled = payload.is_reconciled
+    db.commit()
+
+    updated_acc = compute_single_account_balance(db, account_id)
+    action_label = "標記為已對帳" if payload.is_reconciled else "取消對帳勾選"
+    return {
+        "account_id": account_id,
+        "account_name": acc.name,
+        "is_reconciled": payload.is_reconciled,
+        "updated_count": len(rows),
+        "up_to_date": cutoff.isoformat(),
+        "account": updated_acc,
+        "message": f"已將「{acc.name}」截至 {cutoff.isoformat()} 的 {len(rows)} 筆明細{action_label}。",
     }
