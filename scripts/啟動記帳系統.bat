@@ -1,10 +1,16 @@
 @echo off
 chcp 65001 >nul
-cd /d "%~dp0..\backend"
-if not exist ".venv\Scripts\python.exe" (
-  echo [ERROR] Python virtualenv not found at backend\.venv
+setlocal
+
+set "BACKEND_DIR=%~dp0..\backend"
+set "PYW=%BACKEND_DIR%\.venv\Scripts\pythonw.exe"
+
+if not exist "%PYW%" (
+  echo [ERROR] 找不到 Python 虛擬環境：%PYW%
+  echo 請先執行 scripts\首次環境安裝.bat
   pause
   exit /b 1
 )
-".venv\Scripts\python.exe" run_server.py
-pause
+
+start "" /D "%BACKEND_DIR%" "%PYW%" "%BACKEND_DIR%\run_server.py" %*
+exit /b 0

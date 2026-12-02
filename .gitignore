@@ -28,6 +28,8 @@ backend/mapping.local.json
 .env.*
 !.env.example
 *.log
+*.log.*
+data/server.pid
 
 # OS & Editor
 .DS_Store
