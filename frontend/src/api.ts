@@ -15,9 +15,14 @@ import type {
 } from './types'
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const headers = new Headers(options?.headers)
+  headers.set('X-Ledger-Client', '1')
+  if (!(options?.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
   const res = await fetch(url, {
-    headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
     ...options,
+    headers,
   })
   if (!res.ok) {
     let msg = `HTTP ${res.status}`

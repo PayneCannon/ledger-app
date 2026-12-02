@@ -1,17 +1,25 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config import BASE_DIR
 from app.database import Base, SessionLocal, engine
 from app.routers import accounts, analytics, advances, invoices, sync, system, transactions, wealth
 from app.services.invoice_lottery import check_and_notify_latest_draw
 from app.services.telegram_sync import get_sync_config, sync_from_gas
+
+logger = logging.getLogger("ledger.background")
+
+MUTATING_METHODS = {"POST", "PUT", "DELETE", "PATCH"}
+CSRF_HEADER_NAME = "X-Ledger-Client"
+CSRF_HEADER_VALUE = "1"
 
 
 def _ensure_schema_columns():
@@ -62,14 +70,14 @@ async def _background_sync_loop():
                     await asyncio.to_thread(sync_from_gas, db)
         except Exception:
             # Never crash server on offline boot or transient GAS hiccup
-            pass
+            logger.exception("背景 GAS 同步執行失敗")
 
         try:
             with SessionLocal() as db:
                 await asyncio.to_thread(check_and_notify_latest_draw, db)
         except Exception:
             # Never crash server if MOF RSS or Telegram is temporarily unreachable
-            pass
+            logger.exception("背景發票對獎檢查失敗")
 
         first_run = False
         await asyncio.sleep(max(interval, 60) if interval >= 15 else 60)
@@ -92,6 +100,18 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+@app.middleware("http")
+async def enforce_csrf_header(request: Request, call_next):
+    if request.method in MUTATING_METHODS:
+        if request.headers.get(CSRF_HEADER_NAME) != CSRF_HEADER_VALUE:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": f"Missing or invalid {CSRF_HEADER_NAME} header"},
+            )
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -102,7 +122,12 @@ app.add_middleware(
     ],
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", CSRF_HEADER_NAME],
+)
+
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=["127.0.0.1", "localhost"],
 )
 
 app.include_router(analytics.router)
@@ -115,6 +140,7 @@ app.include_router(wealth.router)
 app.include_router(system.router)
 
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
+FRONTEND_DIST_RESOLVED = FRONTEND_DIST.resolve()
 if FRONTEND_DIST.exists():
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():
@@ -122,9 +148,14 @@ if FRONTEND_DIST.exists():
 
     @app.get("/{full_path:path}")
     def serve_spa(full_path: str):
-        if full_path.startswith("api/"):
+        if full_path == "api" or full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API endpoint not found")
-        target = FRONTEND_DIST / full_path
+        try:
+            target = (FRONTEND_DIST_RESOLVED / full_path).resolve()
+        except (ValueError, OSError):
+            raise HTTPException(status_code=404, detail="Not found")
+        if not target.is_relative_to(FRONTEND_DIST_RESOLVED):
+            raise HTTPException(status_code=404, detail="Not found")
         if target.is_file():
             return FileResponse(str(target))
-        return FileResponse(str(FRONTEND_DIST / "index.html"))
+        return FileResponse(str(FRONTEND_DIST_RESOLVED / "index.html"))

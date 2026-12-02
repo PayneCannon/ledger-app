@@ -1,3 +1,5 @@
+import os
+from datetime import date
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parents[2]  # ledger-app/
@@ -11,4 +13,14 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 
 DATABASE_URL = f"sqlite:///{DB_PATH.as_posix()}"
-DEFAULT_BASELINE_DATE = "2026-11-01"
+
+
+def get_default_baseline_date() -> str:
+    env_val = os.getenv("LEDGER_BASELINE_DATE", "").strip()
+    if env_val:
+        date.fromisoformat(env_val)
+        return env_val
+    return date.today().replace(day=1).isoformat()
+
+
+DEFAULT_BASELINE_DATE = get_default_baseline_date()

@@ -21,7 +21,8 @@
 3. 將編輯器原本的程式碼全選刪除，完整貼上本機檔案 `ledger-app\gas\Code.gs` 的全部內容並按 **Ctrl + S 儲存**。
 4. 在 Apps Script 左側選單點擊 **「專案設定」（齒輪圖示）**，拉到最下方 **「指令碼屬性」**，點擊 **新增指令碼屬性**，填入：
    - `BOT_TOKEN`：貼上步驟 1 的 Telegram Bot Token
-   - `SYNC_SECRET`：打開本機記帳網頁 → 切到 **「Telegram 同步與發票」** 頁籤 → 點擊「產生隨機密鑰」並複製貼上
+   - `SYNC_SECRET`：打開本機記帳網頁 → 切到 **「Telegram 同步與發票」** 頁籤 → 點擊「產生隨機密鑰」並複製貼上（供本機 POST body 同步驗證用）
+   - `WEBHOOK_SECRET`：再產生一組**不同的**強隨機字串（建議 32 字元以上，供 Telegram Webhook `?hook=...` 來源驗證用，阻擋外部偽造請求）
    - `ALLOWED_USER_ID`：先留空（等一下用 `/myid` 查完再補填）
 5. 點擊右上角 **「部署」→「新增部署作業」**：
    - 選取類型：點擊左側齒輪選 **「網頁應用程式」**
@@ -35,7 +36,7 @@
 ## 步驟 3：綁定 Webhook 並取得自己的 User ID（約 1 分鐘）
 
 1. 回到 Apps Script 程式碼編輯器，找到最下方的 `registerWebhook()` 函式，將裡面的 `webAppUrl` 換成你剛複製的 `/exec` 網址並儲存。
-2. 上方下拉選單選 `registerWebhook`，點擊 **「執行」**（下方執行記錄出現 `"ok":true` 即代表綁定成功）。
+2. 上方下拉選單選 `registerWebhook`，點擊 **「執行」**（腳本會自動在網址附加 `?hook=WEBHOOK_SECRET` 並向 Telegram 註冊；下方執行記錄出現 `"ok":true` 即代表綁定成功）。
 3. 回到 Telegram 搜尋並點開你的私人 Bot，按「開始」並傳送：
    ```text
    /myid

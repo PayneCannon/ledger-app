@@ -11,7 +11,7 @@ import openpyxl
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import DEFAULT_BASELINE_DATE, MAPPING_PATH
+from app.config import MAPPING_PATH, get_default_baseline_date
 from app.models import (
     Account,
     AdvanceItem,
@@ -350,7 +350,7 @@ def import_suishouji_file(
     # Ensure baseline_date setting exists
     setting = db.get(AppSetting, "baseline_date")
     if setting is None:
-        setting = AppSetting(key="baseline_date", value=DEFAULT_BASELINE_DATE)
+        setting = AppSetting(key="baseline_date", value=get_default_baseline_date())
         db.add(setting)
         db.flush()
     baseline_date = date.fromisoformat(setting.value)

@@ -1,7 +1,7 @@
 """Local Telegram + Google Apps Script (Scheme B) sync service and invoice commit workflow."""
-import json
+import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 import httpx
@@ -19,6 +19,27 @@ from app.services.text_parser import (
     parse_quick_message,
     suggest_category_for_text,
 )
+
+logger = logging.getLogger("ledger.sync")
+
+UNDO_MAX_AGE_HOURS = 48
+TELEGRAM_UNDOABLE_SOURCES = ("tg_text", "tg_photo")
+PROCESSED_SYNC_STATUSES = ("ok", "duplicate", "undone", "rejected", "error")
+
+
+class TransientSyncError(RuntimeError):
+    """Retryable network/upstream error where the cloud inbox row should be retained for the next sync."""
+
+
+def _is_transient_sync_error(exc: Exception) -> bool:
+    if isinstance(exc, TransientSyncError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code if exc.response is not None else 0
+        return status in (408, 429) or status >= 500
+    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError, ConnectionError, TimeoutError)):
+        return True
+    return False
 
 SYNC_SETTING_KEYS = (
     "tg_bot_token",
@@ -201,6 +222,7 @@ def commit_invoice_record(
     invoice_kind: str = "einvoice_qr",
     buyer_ban: Optional[str] = None,
     seller_ban: Optional[str] = None,
+    external_id: Optional[str] = None,
 ) -> dict[str, Any]:
     norm_no = normalize_invoice_no(invoice_no) or invoice_no.strip().upper()
     existing = db.scalar(select(Transaction).where(Transaction.invoice_no == norm_no))
@@ -258,7 +280,7 @@ def commit_invoice_record(
     db.add(
         SyncLog(
             source=source,
-            external_id=norm_no,
+            external_id=external_id or norm_no,
             raw_input=note,
             status="ok",
             summary=res["summary"],
@@ -288,8 +310,8 @@ def _tg_send_message(
         }
     try:
         client.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json=payload, timeout=15)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Telegram sendMessage 失敗：%s", exc)
 
 
 def _tg_download_photo_bytes(client: httpx.Client, bot_token: str, file_id: str) -> bytes:
@@ -308,9 +330,53 @@ def _tg_download_photo_bytes(client: httpx.Client, bot_token: str, file_id: str)
     return img_r.content
 
 
-def _undo_transactions(db: Session, tx_ids: list[int]) -> str:
-    deleted = 0
+def _get_undoable_tx_ids(db: Session, max_age_hours: int = UNDO_MAX_AGE_HOURS) -> set[int]:
+    """Return transaction IDs created via Telegram within the allowed undo window."""
+    cutoff = datetime.now() - timedelta(hours=max_age_hours)
+    rows = db.scalars(
+        select(SyncLog.created_tx_ids).where(
+            SyncLog.source.in_(TELEGRAM_UNDOABLE_SOURCES),
+            SyncLog.status == "ok",
+            SyncLog.synced_at >= cutoff,
+            SyncLog.created_tx_ids.is_not(None),
+        )
+    ).all()
+    allowed: set[int] = set()
+    for raw in rows:
+        if not raw:
+            continue
+        for part in raw.split(","):
+            part = part.strip()
+            if part.isdigit():
+                allowed.add(int(part))
+    return allowed
+
+
+def _undo_transactions(
+    db: Session,
+    tx_ids: list[int],
+    max_age_hours: int = UNDO_MAX_AGE_HOURS,
+) -> dict[str, Any]:
+    unique_ids: list[int] = []
+    seen: set[int] = set()
     for tid in tx_ids:
+        if tid not in seen:
+            seen.add(tid)
+            unique_ids.append(tid)
+
+    if not unique_ids:
+        return {
+            "deleted_ids": [],
+            "rejected_ids": [],
+            "message": "撤銷請求未包含有效的交易編號。",
+        }
+
+    allowed_ids = _get_undoable_tx_ids(db, max_age_hours=max_age_hours)
+    eligible_ids = [tid for tid in unique_ids if tid in allowed_ids]
+    rejected_ids = [tid for tid in unique_ids if tid not in allowed_ids]
+
+    deleted_ids: list[int] = []
+    for tid in eligible_ids:
         tx = db.get(Transaction, tid)
         if not tx:
             continue
@@ -319,9 +385,33 @@ def _undo_transactions(db: Session, tx_ids: list[int]) -> str:
             if item.settled_amount <= 0.01:
                 db.delete(item)
         db.delete(tx)
-        deleted += 1
-    db.commit()
-    return f"已撤銷刪除 {deleted} 筆交易（#{', #'.join(str(i) for i in tx_ids)}）。"
+        deleted_ids.append(tid)
+
+    if deleted_ids:
+        db.commit()
+
+    if not eligible_ids:
+        msg = (
+            f"拒絕撤銷：僅允許撤銷最近 {max_age_hours} 小時內由 Telegram 建立的交易"
+            f"（已略過 #{', #'.join(str(i) for i in rejected_ids)}）。"
+        )
+    elif not deleted_ids and not rejected_ids:
+        msg = "找不到可撤銷的交易（可能先前已刪除）。"
+    elif rejected_ids:
+        deleted_str = f"#{', #'.join(str(i) for i in deleted_ids)}" if deleted_ids else "無"
+        msg = (
+            f"已撤銷刪除 {len(deleted_ids)} 筆交易（{deleted_str}）；"
+            f"已拒絕 {len(rejected_ids)} 筆非近 {max_age_hours} 小時 Telegram 交易"
+            f"（#{', #'.join(str(i) for i in rejected_ids)}）。"
+        )
+    else:
+        msg = f"已撤銷刪除 {len(deleted_ids)} 筆交易（#{', #'.join(str(i) for i in deleted_ids)}）。"
+
+    return {
+        "deleted_ids": deleted_ids,
+        "rejected_ids": rejected_ids,
+        "message": msg,
+    }
 
 
 def test_sync_connection(db: Session) -> dict[str, Any]:
@@ -345,9 +435,9 @@ def test_sync_connection(db: Session) -> dict[str, Any]:
 
         if cfg["gas_webhook_url"] and cfg["gas_sync_secret"]:
             try:
-                r = client.get(
+                r = client.post(
                     cfg["gas_webhook_url"],
-                    params={"action": "ping", "token": cfg["gas_sync_secret"]},
+                    json={"action": "ping", "token": cfg["gas_sync_secret"]},
                 )
                 j = r.json()
                 if j.get("ok"):
@@ -372,9 +462,9 @@ def sync_from_gas(db: Session) -> dict[str, Any]:
         raise ValueError("請先設定你的 Telegram User ID 白名單。")
 
     with httpx.Client(follow_redirects=True, timeout=25) as client:
-        pull_resp = client.get(
+        pull_resp = client.post(
             cfg["gas_webhook_url"],
-            params={"action": "pull", "token": cfg["gas_sync_secret"]},
+            json={"action": "pull", "token": cfg["gas_sync_secret"]},
         )
         pull_resp.raise_for_status()
         payload = pull_resp.json()
@@ -387,9 +477,10 @@ def sync_from_gas(db: Session) -> dict[str, Any]:
 
         ack_ids: list[str] = []
         results: list[dict[str, Any]] = []
+        seen_row_ids: set[str] = set()
 
         for item in items:
-            row_id = str(item.get("row_id", ""))
+            row_id = str(item.get("row_id", "")).strip()
             user_id = str(item.get("user_id", "")).strip()
             kind = str(item.get("kind", "text")).strip()
             text = str(item.get("text", "")).strip()
@@ -398,8 +489,32 @@ def sync_from_gas(db: Session) -> dict[str, Any]:
 
             # Double whitelist check on local PC
             if user_id != str(cfg["tg_user_id"]).strip():
-                ack_ids.append(row_id)
+                if row_id:
+                    ack_ids.append(row_id)
                 continue
+
+            # Idempotency check: skip rows already processed (e.g. previous commit succeeded but ack failed)
+            if row_id:
+                if row_id in seen_row_ids:
+                    ack_ids.append(row_id)
+                    continue
+                seen_row_ids.add(row_id)
+                existing_log = db.scalar(
+                    select(SyncLog).where(
+                        SyncLog.external_id == row_id,
+                        SyncLog.status.in_(PROCESSED_SYNC_STATUSES),
+                    )
+                )
+                if existing_log is not None:
+                    ack_ids.append(row_id)
+                    results.append(
+                        {
+                            "row_id": row_id,
+                            "status": "duplicate",
+                            "summary": f"略過重複同步列（row_id={row_id} 已處理）",
+                        }
+                    )
+                    continue
 
             try:
                 occurred_at = (
@@ -415,24 +530,27 @@ def sync_from_gas(db: Session) -> dict[str, Any]:
             try:
                 if kind == "callback" and text.startswith("undo:"):
                     id_list = [int(x) for x in text[5:].split(",") if x.strip().isdigit()]
-                    msg = _undo_transactions(db, id_list)
+                    undo_res = _undo_transactions(db, id_list)
+                    msg = undo_res["message"]
+                    log_status = "undone" if undo_res["deleted_ids"] else "rejected"
                     db.add(
                         SyncLog(
                             source="tg_callback",
                             external_id=row_id,
                             raw_input=text,
-                            status="undone",
+                            status=log_status,
                             summary=msg,
-                            created_tx_ids=text[5:],
+                            created_tx_ids=",".join(str(i) for i in undo_res["deleted_ids"]),
                         )
                     )
                     db.commit()
-                    _tg_send_message(client, cfg["tg_bot_token"], user_id, f"↩️ {msg}")
-                    results.append({"row_id": row_id, "status": "undone", "summary": msg})
+                    prefix = "↩️" if undo_res["deleted_ids"] else "⚠️"
+                    _tg_send_message(client, cfg["tg_bot_token"], user_id, f"{prefix} {msg}")
+                    results.append({"row_id": row_id, "status": log_status, "summary": msg})
 
                 elif kind == "photo" and file_id:
                     if not cfg["tg_bot_token"]:
-                        raise ValueError("尚未設定 Bot Token，無法向 Telegram 下載發票照片")
+                        raise TransientSyncError("尚未設定 Bot Token，無法向 Telegram 下載發票照片")
                     img_bytes = _tg_download_photo_bytes(client, cfg["tg_bot_token"], file_id)
                     decoded = decode_any_invoice_image_bytes(img_bytes)
                     # img_bytes is discarded immediately after decoding (never saved to disk)
@@ -458,8 +576,20 @@ def sync_from_gas(db: Session) -> dict[str, Any]:
                         invoice_kind=analyzed["invoice_kind"],
                         buyer_ban=analyzed.get("buyer_ban"),
                         seller_ban=analyzed.get("seller_ban"),
+                        external_id=row_id or None,
                     )
                     if res["status"] == "duplicate":
+                        if row_id:
+                            db.add(
+                                SyncLog(
+                                    source="tg_photo",
+                                    external_id=row_id,
+                                    raw_input=text or file_id,
+                                    status="duplicate",
+                                    summary=res["summary"],
+                                )
+                            )
+                            db.commit()
                         _tg_send_message(client, cfg["tg_bot_token"], user_id, f"⚠️ {res['summary']}")
                     else:
                         is_trad = analyzed["invoice_kind"] == "traditional_ocr"
@@ -522,36 +652,52 @@ def sync_from_gas(db: Session) -> dict[str, Any]:
                     )
                     results.append({"row_id": row_id, "status": "ok", "summary": res["summary"]})
 
-                ack_ids.append(row_id)
+                if row_id:
+                    ack_ids.append(row_id)
 
             except Exception as exc:
                 err_msg = str(exc)
-                db.add(
-                    SyncLog(
-                        source=f"tg_{kind}",
-                        external_id=row_id,
-                        raw_input=text or file_id,
-                        status="error",
-                        error_message=err_msg,
+                if _is_transient_sync_error(exc):
+                    logger.warning("暫時性同步錯誤（保留雲端列待下次重試）row_id=%s: %s", row_id, exc)
+                    db.add(
+                        SyncLog(
+                            source=f"tg_{kind}",
+                            external_id=row_id,
+                            raw_input=text or file_id,
+                            status="retry",
+                            error_message=err_msg,
+                        )
                     )
-                )
-                db.commit()
-                _tg_send_message(
-                    client,
-                    cfg["tg_bot_token"],
-                    user_id,
-                    f"⚠️ 無法自動入帳：「{text or '發票照片'}」\n原因：{err_msg}",
-                )
-                # Ack even failed rows so cloud inbox stays empty; user sees full error in Telegram & Web UI
-                ack_ids.append(row_id)
-                results.append({"row_id": row_id, "status": "error", "summary": err_msg})
+                    db.commit()
+                    results.append({"row_id": row_id, "status": "retry", "summary": err_msg})
+                else:
+                    logger.warning("解析或處理失敗（已清除雲端列並通知）row_id=%s: %s", row_id, exc)
+                    db.add(
+                        SyncLog(
+                            source=f"tg_{kind}",
+                            external_id=row_id,
+                            raw_input=text or file_id,
+                            status="error",
+                            error_message=err_msg,
+                        )
+                    )
+                    db.commit()
+                    _tg_send_message(
+                        client,
+                        cfg["tg_bot_token"],
+                        user_id,
+                        f"⚠️ 無法自動入帳：「{text or '發票照片'}」\n原因：{err_msg}",
+                    )
+                    # Ack permanent/parse errors so cloud inbox stays clean; user sees error in Telegram & Web UI
+                    if row_id:
+                        ack_ids.append(row_id)
+                    results.append({"row_id": row_id, "status": "error", "summary": err_msg})
 
         wiped = 0
         if ack_ids:
             ack_resp = client.post(
                 cfg["gas_webhook_url"],
-                params={"action": "ack", "token": cfg["gas_sync_secret"]},
-                json={"row_ids": ack_ids},
+                json={"action": "ack", "token": cfg["gas_sync_secret"], "row_ids": ack_ids},
             )
             ack_resp.raise_for_status()
             wiped = ack_resp.json().get("deleted", len(ack_ids))

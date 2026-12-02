@@ -5,7 +5,7 @@ from typing import Any, Optional
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
-from app.config import DEFAULT_BASELINE_DATE
+from app.config import get_default_baseline_date
 from app.models import Account, AppSetting, Category, Transaction
 
 
@@ -16,7 +16,7 @@ def get_baseline_date(db: Session) -> date:
             return date.fromisoformat(setting.value)
         except ValueError:
             pass
-    return date.fromisoformat(DEFAULT_BASELINE_DATE)
+    return date.fromisoformat(get_default_baseline_date())
 
 
 def compute_account_balances(db: Session) -> list[dict[str, Any]]:
