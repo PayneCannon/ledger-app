@@ -23,6 +23,8 @@ backend/mapping.local.json
 *.xlsx
 *.xlsm
 *.csv
+!examples/*.xlsx
+!examples/*.csv
 
 # Env, secrets & logs
 .env

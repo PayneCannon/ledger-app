@@ -239,6 +239,8 @@ export const api = {
       { method: 'DELETE' },
     ),
 
+  getImportTemplateUrl: (fmt: 'xlsx' | 'csv' = 'xlsx') => `/api/import/template?fmt=${fmt}`,
+
   importSuishouji: (file: File) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -252,6 +254,22 @@ export const api = {
     request<{ backup_file: string; filename: string; size_bytes: number }>('/api/system/backup', {
       method: 'POST',
     }),
+
+  restoreDb: (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<{
+      status: string
+      restored_from: string
+      pre_restore_backup: string | null
+      transactions: number
+      accounts: number
+      categories: number
+    }>('/api/system/restore', {
+      method: 'POST',
+      body: fd,
+    })
+  },
 
   getSyncConfig: () => request<SyncConfig>('/api/sync/config'),
 

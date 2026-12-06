@@ -859,3 +859,167 @@ def test_lifespan_persists_baseline_date_once_on_first_startup(monkeypatch):
 
     eng.dispose()
 
+
+# ---------------------------------------------------------------------------
+# 12. Import template download & end-to-end import of examples/import_template.*
+# ---------------------------------------------------------------------------
+
+
+def test_import_templates_download_and_import_cleanly(client: TestClient, seeded_db: Session):
+    # Template download endpoints
+    r_xlsx = client.get("/api/import/template", params={"fmt": "xlsx"})
+    assert r_xlsx.status_code == 200
+    assert r_xlsx.content.startswith(b"PK")  # valid zip/xlsx
+
+    r_csv = client.get("/api/import/template", params={"fmt": "csv"})
+    assert r_csv.status_code == 200
+    assert "交易類型" in r_csv.content.decode("utf-8-sig")
+
+    r_bad = client.get("/api/import/template", params={"fmt": "txt"})
+    assert r_bad.status_code == 400
+
+    # Upload xlsx template -> imports all 9 sample rows cleanly
+    r_up1 = client.post(
+        "/api/import/suishouji",
+        files={"file": ("import_template.xlsx", r_xlsx.content, "application/octet-stream")},
+        headers=HEADERS,
+    )
+    assert r_up1.status_code == 200, r_up1.text
+    s1 = r_up1.json()
+    assert s1["total_rows"] == 9
+    assert s1["inserted"] == 9
+    assert s1["skipped_duplicates"] == 0
+
+    # Re-uploading equivalent csv template skips duplicates cleanly
+    r_up2 = client.post(
+        "/api/import/suishouji",
+        files={"file": ("import_template.csv", r_csv.content, "text/csv")},
+        headers=HEADERS,
+    )
+    assert r_up2.status_code == 200, r_up2.text
+    s2 = r_up2.json()
+    assert s2["total_rows"] == 9
+    assert s2["inserted"] == 0
+    assert s2["skipped_duplicates"] == 9
+
+
+# ---------------------------------------------------------------------------
+# 13. Restore DB backup validates, auto-backs up live DB, restores & migrates
+# ---------------------------------------------------------------------------
+
+
+def test_restore_db_backup_validates_auto_backups_and_restores(
+    client: TestClient, tmp_path, monkeypatch
+):
+    import sqlite3
+    from sqlalchemy import create_engine
+    from app.database import Base
+    from app.routers import system as system_router
+
+    live_db = tmp_path / "live.db"
+    backups_dir = tmp_path / "backups"
+    incoming_db = tmp_path / "incoming_backup.db"
+    wrong_schema_db = tmp_path / "other.db"
+
+    # Build a live DB with 1 marker account ("舊正式帳本帳戶")
+    live_eng = create_engine(f"sqlite:///{live_db.as_posix()}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=live_eng)
+    with sqlite3.connect(str(live_db)) as conn:
+        conn.execute(
+            "INSERT INTO accounts (name, account_type, currency, opening_balance, is_active, sort_order, created_at) "
+            "VALUES ('舊正式帳本帳戶', 'bank', 'TWD', 999.0, 1, 10, '2026-11-01 00:00:00')"
+        )
+        conn.commit()
+
+    # Build an incoming older-schema backup DB (missing loan_payments.principal_tx_id)
+    in_eng = create_engine(f"sqlite:///{incoming_db.as_posix()}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=in_eng)
+    in_eng.dispose()
+    with sqlite3.connect(str(incoming_db)) as conn:
+        conn.execute("DROP TABLE loan_payments")
+        conn.execute(
+            "CREATE TABLE loan_payments ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "liability_id INTEGER NOT NULL, "
+            "tx_id INTEGER, "
+            "payment_date DATE NOT NULL, "
+            "principal_paid FLOAT NOT NULL DEFAULT 0, "
+            "interest_paid FLOAT NOT NULL DEFAULT 0, "
+            "created_at DATETIME)"
+        )
+        conn.execute(
+            "INSERT INTO accounts (name, account_type, currency, opening_balance, is_active, sort_order, created_at) "
+            "VALUES ('還原來源帳戶', 'cash', 'TWD', 8888.0, 1, 10, '2026-11-01 00:00:00')"
+        )
+        conn.commit()
+
+    # Build an unrelated SQLite file missing required tables
+    with sqlite3.connect(str(wrong_schema_db)) as conn:
+        conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        conn.commit()
+
+    monkeypatch.setattr(system_router, "DB_PATH", live_db)
+    monkeypatch.setattr(system_router, "BACKUP_DIR", backups_dir)
+    monkeypatch.setattr(system_router, "engine", live_eng)
+
+    try:
+        # 1. Missing CSRF header -> 403
+        r_csrf = client.post(
+            "/api/system/restore",
+            files={"file": ("backup.db", incoming_db.read_bytes(), "application/octet-stream")},
+        )
+        assert r_csrf.status_code == 403
+
+        # 2. Invalid extension -> 400
+        r_ext = client.post(
+            "/api/system/restore",
+            files={"file": ("bad.txt", b"hello", "text/plain")},
+            headers=HEADERS,
+        )
+        assert r_ext.status_code == 400
+
+        # 3. Non-SQLite bytes with .db extension -> 400
+        r_magic = client.post(
+            "/api/system/restore",
+            files={"file": ("fake.db", b"not a sqlite file", "application/octet-stream")},
+            headers=HEADERS,
+        )
+        assert r_magic.status_code == 400
+
+        # 4. Valid SQLite but missing ledger tables -> 400
+        r_schema = client.post(
+            "/api/system/restore",
+            files={"file": ("other.db", wrong_schema_db.read_bytes(), "application/octet-stream")},
+            headers=HEADERS,
+        )
+        assert r_schema.status_code == 400
+
+        # 5. Valid backup restore succeeds, creates pre_restore safety backup, and migrates schema
+        r_ok = client.post(
+            "/api/system/restore",
+            files={"file": ("incoming_backup.db", incoming_db.read_bytes(), "application/octet-stream")},
+            headers=HEADERS,
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        res = r_ok.json()
+        assert res["status"] == "ok"
+        assert res["accounts"] == 1
+        assert res["pre_restore_backup"] is not None
+        pre_backup_path = backups_dir / res["pre_restore_backup"]
+        assert pre_backup_path.is_file()
+
+        # Verify pre_restore backup still holds old live account
+        with sqlite3.connect(str(pre_backup_path)) as conn:
+            old_names = [r[0] for r in conn.execute("SELECT name FROM accounts").fetchall()]
+            assert old_names == ["舊正式帳本帳戶"]
+
+        # Verify live_db now holds restored account AND has migrated loan_payments.principal_tx_id
+        with sqlite3.connect(str(live_db)) as conn:
+            new_names = [r[0] for r in conn.execute("SELECT name FROM accounts").fetchall()]
+            assert new_names == ["還原來源帳戶"]
+            lp_cols = {r[1] for r in conn.execute("PRAGMA table_info(loan_payments)").fetchall()}
+            assert "principal_tx_id" in lp_cols
+    finally:
+        live_eng.dispose()
+
+

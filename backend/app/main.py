@@ -10,7 +10,7 @@ from sqlalchemy import text
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config import BASE_DIR
-from app.database import Base, SessionLocal, engine
+from app.database import Base, SessionLocal, engine, ensure_schema_columns
 from app.routers import accounts, analytics, advances, invoices, sync, system, transactions, wealth
 from app.services.invoice_lottery import check_and_notify_latest_draw
 from app.services.ledger import ensure_default_baseline_date
@@ -25,35 +25,7 @@ CSRF_HEADER_VALUE = "1"
 
 def _ensure_schema_columns():
     """Lightweight idempotent SQLite column migrations for existing databases."""
-    migrations = {
-        "categories": [
-            ("is_active", "BOOLEAN NOT NULL DEFAULT 1"),
-        ],
-        "assets": [
-            ("strategy", "VARCHAR(40) NOT NULL DEFAULT 'long_term'"),
-            ("institution", "VARCHAR(60)"),
-            ("is_archived", "BOOLEAN NOT NULL DEFAULT 0"),
-        ],
-        "asset_trades": [
-            ("linked_tx_id", "INTEGER"),
-            ("fx_rate", "FLOAT"),
-            ("exit_tag", "VARCHAR(40)"),
-        ],
-        "loan_payments": [
-            ("principal_tx_id", "INTEGER"),
-        ],
-    }
-    with engine.begin() as conn:
-        for table_name, col_defs in migrations.items():
-            existing = {
-                row[1]
-                for row in conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
-            }
-            if not existing:
-                continue
-            for col_name, col_sql in col_defs:
-                if col_name not in existing:
-                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_sql}"))
+    ensure_schema_columns(engine)
 
 
 async def _background_sync_loop():

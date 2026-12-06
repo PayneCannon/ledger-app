@@ -3,18 +3,24 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.config import BACKUP_DIR, DB_PATH
-from app.database import get_db
+from app.config import BACKUP_DIR, BASE_DIR, DB_PATH
+from app.database import Base, engine, ensure_schema_columns, get_db
 from app.models import Account, AdvanceItem, AppSetting, Category, Transaction
 from app.schemas import CategoryCreate, CategoryUpdate, SettingUpdate
+from app.services import text_parser
 from app.services.importer import import_suishouji_file
 from app.services.ledger import get_baseline_date
 
 router = APIRouter(prefix="/api", tags=["system"])
+
+SQLITE_MAGIC = b"SQLite format 3\x00"
+MAX_RESTORE_BYTES = 200 * 1024 * 1024  # 200 MB
+REQUIRED_LEDGER_TABLES = {"accounts", "categories", "transactions"}
 
 
 @router.get("/health")
@@ -171,6 +177,23 @@ def update_settings(payload: SettingUpdate, db: Session = Depends(get_db)):
     return {"baseline_date": get_baseline_date(db).isoformat()}
 
 
+@router.get("/import/template")
+def download_import_template(fmt: str = Query(default="xlsx")):
+    fmt_clean = (fmt or "xlsx").strip().lower()
+    if fmt_clean not in ("xlsx", "csv"):
+        raise HTTPException(status_code=400, detail="範本格式僅支援 xlsx 或 csv")
+    filename = f"import_template.{fmt_clean}"
+    template_path = BASE_DIR / "examples" / filename
+    if not template_path.is_file():
+        raise HTTPException(status_code=404, detail=f"找不到範本檔案：{filename}")
+    media_type = (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        if fmt_clean == "xlsx"
+        else "text/csv; charset=utf-8"
+    )
+    return FileResponse(str(template_path), filename=filename, media_type=media_type)
+
+
 @router.post("/import/suishouji")
 async def upload_suishouji(file: UploadFile = File(...), db: Session = Depends(get_db)):
     suffix = Path(file.filename or "upload.xlsx").suffix.lower()
@@ -210,3 +233,106 @@ def create_db_backup():
         "filename": dest.name,
         "size_bytes": dest.stat().st_size,
     }
+
+
+@router.post("/system/restore")
+async def restore_db_backup(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    raw_name = Path(file.filename or "backup.db").name
+    suffix = Path(raw_name).suffix.lower()
+    if suffix not in (".db", ".sqlite", ".sqlite3"):
+        raise HTTPException(status_code=400, detail="僅支援還原 .db / .sqlite / .sqlite3 備份檔案")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="上傳的備份檔案為空")
+    if len(content) > MAX_RESTORE_BYTES:
+        raise HTTPException(status_code=400, detail="備份檔案超過 200 MB 上限")
+    if not content.startswith(SQLITE_MAGIC):
+        raise HTTPException(status_code=400, detail="檔案格式錯誤，並非有效的 SQLite 資料庫檔案")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".db") as tmp:
+        tmp.write(content)
+        tmp_path = Path(tmp.name)
+
+    try:
+        # 1. Validate SQLite integrity and required ledger schema before touching live DB
+        try:
+            check_conn = sqlite3.connect(str(tmp_path))
+            try:
+                integrity = check_conn.execute("PRAGMA integrity_check").fetchone()
+                if not integrity or str(integrity[0]).lower() != "ok":
+                    raise HTTPException(status_code=400, detail="備份資料庫完整性檢查失敗，檔案可能已損毀")
+                tables = {
+                    row[0]
+                    for row in check_conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                missing_tables = REQUIRED_LEDGER_TABLES - tables
+                if missing_tables:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"此 SQLite 檔案並非本記帳系統資料庫（缺少資料表：{', '.join(sorted(missing_tables))}）",
+                    )
+            finally:
+                check_conn.close()
+        except HTTPException:
+            raise
+        except sqlite3.DatabaseError as exc:
+            raise HTTPException(status_code=400, detail=f"無法讀取備份資料庫：{exc}")
+
+        # 2. Always create a safety backup of the current live DB before overwriting
+        pre_backup_name = None
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        if DB_PATH.exists():
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            pre_dest = BACKUP_DIR / f"pre_restore_{ts}.db"
+            cur_src = sqlite3.connect(str(DB_PATH))
+            cur_dst = sqlite3.connect(str(pre_dest))
+            try:
+                cur_src.backup(cur_dst)
+            finally:
+                cur_dst.close()
+                cur_src.close()
+            pre_backup_name = pre_dest.name
+
+        # 3. Release SQLAlchemy connections and safely hot-restore via sqlite3.backup()
+        db.close()
+        engine.dispose()
+
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        restore_src = sqlite3.connect(str(tmp_path))
+        restore_dst = sqlite3.connect(str(DB_PATH))
+        try:
+            restore_src.backup(restore_dst)
+            restore_dst.commit()
+        finally:
+            restore_dst.close()
+            restore_src.close()
+
+        # 4. Run idempotent schema upgrades for older backups & clear parser cache
+        Base.metadata.create_all(bind=engine)
+        ensure_schema_columns(engine)
+        text_parser._VOCAB_CACHE["loaded"] = False
+        text_parser._VOCAB_CACHE["token_to_cat"] = {}
+        text_parser._VOCAB_CACHE["count"] = 0
+
+        # 5. Read restored summary counts
+        verify_conn = sqlite3.connect(str(DB_PATH))
+        try:
+            tx_count = int(verify_conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
+            acc_count = int(verify_conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
+            cat_count = int(verify_conn.execute("SELECT COUNT(*) FROM categories").fetchone()[0])
+        finally:
+            verify_conn.close()
+
+        return {
+            "status": "ok",
+            "restored_from": raw_name,
+            "pre_restore_backup": pre_backup_name,
+            "transactions": tx_count,
+            "accounts": acc_count,
+            "categories": cat_count,
+        }
+    finally:
+        tmp_path.unlink(missing_ok=True)

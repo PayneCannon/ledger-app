@@ -6,10 +6,12 @@ import {
   Check,
   CheckCircle2,
   DatabaseBackup,
+  Download,
   Edit3,
   FolderTree,
   Landmark,
   Plus,
+  RotateCcw,
   Save,
   Search,
   Upload,
@@ -56,8 +58,9 @@ export function AccountsPage({ accountsData, categories, onDataChanged }: Accoun
   const [editAccActive, setEditAccActive] = useState(true)
   const [savingAccEdit, setSavingAccEdit] = useState(false)
 
-  // Import state
+  // Import / Restore state
   const [importing, setImporting] = useState(false)
+  const [restoring, setRestoring] = useState(false)
 
   // Category management state
   const [catTypeTab, setCatTypeTab] = useState<'expense' | 'income'>('expense')
@@ -286,6 +289,34 @@ export function AccountsPage({ accountsData, categories, onDataChanged }: Accoun
     }
   }
 
+  const handleRestoreDb = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    if (
+      !confirm(
+        `確定要從備份檔「${file.name}」還原資料庫嗎？\n\n此操作會覆蓋目前所有帳務資料（系統會在覆蓋前自動將現有資料庫備份至 data/backups/）。`,
+      )
+    ) {
+      return
+    }
+    setRestoring(true)
+    try {
+      const res = await api.restoreDb(file)
+      onDataChanged()
+      const preNote = res.pre_restore_backup
+        ? `（原資料已先自動備份為 ${res.pre_restore_backup}）`
+        : ''
+      showToast(
+        `還原完成！共載入 ${res.accounts} 個帳戶、${res.transactions} 筆交易${preNote}`,
+      )
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '還原備份失敗')
+    } finally {
+      setRestoring(false)
+    }
+  }
+
   // --- Category handlers ---
   const openNewCategoryModal = (presetParent = '') => {
     setEditingCat(null)
@@ -473,7 +504,7 @@ export function AccountsPage({ accountsData, categories, onDataChanged }: Accoun
         <div className="flex flex-wrap items-center gap-2">
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">
             <Upload className="h-4 w-4" />
-            {importing ? '匯入中...' : '匯入隨手記檔 (.xlsx/.csv)'}
+            {importing ? '匯入中...' : '匯入帳務檔 (.xlsx/.csv)'}
             <input
               type="file"
               accept=".xlsx,.xlsm,.csv"
@@ -482,6 +513,15 @@ export function AccountsPage({ accountsData, categories, onDataChanged }: Accoun
               className="hidden"
             />
           </label>
+          <a
+            href={api.getImportTemplateUrl('xlsx')}
+            download="import_template.xlsx"
+            title="下載 Excel 匯入範本（examples/ 資料夾內亦附 .csv 範本）"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <Download className="h-4 w-4" />
+            下載範本
+          </a>
           <button
             onClick={handleBackup}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
@@ -489,6 +529,20 @@ export function AccountsPage({ accountsData, categories, onDataChanged }: Accoun
             <DatabaseBackup className="h-4 w-4" />
             一鍵備份資料庫
           </button>
+          <label
+            title="選擇 .db 備份檔還原資料庫（還原前會自動備份現有資料）"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50/70 px-3 py-2 text-xs font-medium text-amber-800 hover:bg-amber-100/80"
+          >
+            <RotateCcw className="h-4 w-4" />
+            {restoring ? '還原中...' : '還原備份 (.db)'}
+            <input
+              type="file"
+              accept=".db,.sqlite,.sqlite3"
+              onChange={handleRestoreDb}
+              disabled={restoring}
+              className="hidden"
+            />
+          </label>
         </div>
       </div>
 
