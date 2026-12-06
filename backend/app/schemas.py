@@ -94,7 +94,7 @@ class TransactionCreate(BaseModel):
     to_account_id: Optional[int] = None
     category_id: Optional[int] = None
     amount: float
-    currency: str = "TWD"
+    currency: Optional[str] = None
     to_amount: Optional[float] = None
     to_currency: Optional[str] = None
     fx_rate: Optional[float] = None

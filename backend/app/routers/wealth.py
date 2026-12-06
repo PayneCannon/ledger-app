@@ -1006,6 +1006,7 @@ def record_loan_payment(liability_id: int, payload: LoanPaymentCreate, db: Sessi
         raise HTTPException(status_code=404, detail="找不到負債／貸款項目")
 
     tx_id = None
+    principal_tx_id = None
     pay_dt = datetime(payload.payment_date.year, payload.payment_date.month, payload.payment_date.day, 12, 0, 0)
     extra = f" — {payload.note.strip()}" if payload.note and payload.note.strip() else ""
 
@@ -1044,12 +1045,14 @@ def record_loan_payment(liability_id: int, payload: LoanPaymentCreate, db: Sessi
             )
             db.add(pr_tx)
             db.flush()
+            principal_tx_id = pr_tx.id
             if tx_id is None:
                 tx_id = pr_tx.id
 
     lp = LoanPayment(
         liability_id=lb.id,
         tx_id=tx_id,
+        principal_tx_id=principal_tx_id,
         payment_date=payload.payment_date,
         principal_paid=round(payload.principal_paid, 2),
         interest_paid=round(payload.interest_paid, 2),
@@ -1064,4 +1067,5 @@ def record_loan_payment(liability_id: int, payload: LoanPaymentCreate, db: Sessi
         "payment_id": lp.id,
         "remaining_principal": lb.remaining_principal,
         "tx_id": tx_id,
+        "principal_tx_id": principal_tx_id,
     }

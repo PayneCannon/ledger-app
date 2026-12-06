@@ -8,7 +8,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Account, AdvanceItem, AppSetting, SyncLog, Transaction
+from app.models import Account, AdvanceItem, AdvanceSettlement, AppSetting, SyncLog, Transaction
 from app.services.invoice_lottery import format_invoice_no, normalize_invoice_no, upsert_invoice_meta
 from app.services.invoice_ocr import decode_any_invoice_image_bytes
 from app.services.invoice_qr import parse_tw_einvoice_qrs
@@ -373,7 +373,8 @@ def _undo_transactions(
 
     allowed_ids = _get_undoable_tx_ids(db, max_age_hours=max_age_hours)
     eligible_ids = [tid for tid in unique_ids if tid in allowed_ids]
-    rejected_ids = [tid for tid in unique_ids if tid not in allowed_ids]
+    not_allowed_ids = [tid for tid in unique_ids if tid not in allowed_ids]
+    settled_blocked_ids: list[int] = []
 
     deleted_ids: list[int] = []
     for tid in eligible_ids:
@@ -381,29 +382,56 @@ def _undo_transactions(
         if not tx:
             continue
         linked = list(db.scalars(select(AdvanceItem).where(AdvanceItem.source_tx_id == tid)).all())
+        has_settled_adv = any(
+            item.settled_amount > 0.01
+            or db.scalar(
+                select(AdvanceSettlement.id)
+                .where(AdvanceSettlement.advance_item_id == item.id)
+                .limit(1)
+            )
+            is not None
+            for item in linked
+        )
+        if has_settled_adv:
+            settled_blocked_ids.append(tid)
+            continue
         for item in linked:
-            if item.settled_amount <= 0.01:
-                db.delete(item)
+            db.delete(item)
         db.delete(tx)
         deleted_ids.append(tid)
+
+    rejected_ids = not_allowed_ids + settled_blocked_ids
 
     if deleted_ids:
         db.commit()
 
-    if not eligible_ids:
+    if not deleted_ids and settled_blocked_ids and not not_allowed_ids:
+        msg = (
+            f"拒絕撤銷：交易 #{', #'.join(str(i) for i in settled_blocked_ids)} "
+            "關聯的代墊項目已有核銷紀錄，請先刪除對應的「代墊收回」交易後再處理。"
+        )
+    elif not eligible_ids:
         msg = (
             f"拒絕撤銷：僅允許撤銷最近 {max_age_hours} 小時內由 Telegram 建立的交易"
-            f"（已略過 #{', #'.join(str(i) for i in rejected_ids)}）。"
+            f"（已略過 #{', #'.join(str(i) for i in not_allowed_ids)}）。"
         )
     elif not deleted_ids and not rejected_ids:
         msg = "找不到可撤銷的交易（可能先前已刪除）。"
     elif rejected_ids:
-        deleted_str = f"#{', #'.join(str(i) for i in deleted_ids)}" if deleted_ids else "無"
-        msg = (
-            f"已撤銷刪除 {len(deleted_ids)} 筆交易（{deleted_str}）；"
-            f"已拒絕 {len(rejected_ids)} 筆非近 {max_age_hours} 小時 Telegram 交易"
-            f"（#{', #'.join(str(i) for i in rejected_ids)}）。"
-        )
+        parts = []
+        if deleted_ids:
+            parts.append(f"已撤銷刪除 {len(deleted_ids)} 筆交易（#{', #'.join(str(i) for i in deleted_ids)}）")
+        if settled_blocked_ids:
+            parts.append(
+                f"已拒絕 {len(settled_blocked_ids)} 筆已有核銷紀錄的代墊交易"
+                f"（#{', #'.join(str(i) for i in settled_blocked_ids)}）"
+            )
+        if not_allowed_ids:
+            parts.append(
+                f"已拒絕 {len(not_allowed_ids)} 筆非近 {max_age_hours} 小時 Telegram 交易"
+                f"（#{', #'.join(str(i) for i in not_allowed_ids)}）"
+            )
+        msg = "；".join(parts) + "。"
     else:
         msg = f"已撤銷刪除 {len(deleted_ids)} 筆交易（#{', #'.join(str(i) for i in deleted_ids)}）。"
 

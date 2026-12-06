@@ -152,23 +152,27 @@ export function TransactionModal({
       return
     }
 
+    const isMoveType =
+      txType === 'transfer' ||
+      txType === 'advance_out' ||
+      txType === 'advance_reimburse' ||
+      txType === 'advance_settle'
     const payload: Record<string, unknown> = {
       occurred_at: `${occurredAt}:00`,
       tx_type: txType,
       account_id: accountId,
-      to_account_id: txType === 'transfer' ? toAccountId : null,
+      to_account_id: isMoveType ? (toAccountId || null) : null,
       category_id: txType === 'expense' || txType === 'income' ? (categoryId || null) : null,
       amount: parseFloat(amount),
       currency: selectedAcc?.currency ?? 'TWD',
-      to_amount:
-        txType === 'transfer'
-          ? isCrossCurrency && toAmount
-            ? parseFloat(toAmount)
-            : !isCrossCurrency
-              ? parseFloat(amount)
-              : null
-          : null,
-      to_currency: txType === 'transfer' ? selectedToAcc?.currency ?? null : null,
+      to_amount: isMoveType
+        ? isCrossCurrency && toAmount
+          ? parseFloat(toAmount)
+          : !isCrossCurrency
+            ? parseFloat(amount)
+            : null
+        : null,
+      to_currency: isMoveType ? selectedToAcc?.currency ?? null : null,
       fx_rate: isCrossCurrency && fxRate ? parseFloat(fxRate) : null,
       merchant: merchant.trim() || null,
       invoice_no: invoiceNo.trim() || null,

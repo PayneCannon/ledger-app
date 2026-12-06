@@ -281,7 +281,12 @@ class LoanPayment(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     liability_id: Mapped[int] = mapped_column(ForeignKey("liabilities.id"), nullable=False, index=True)
-    tx_id: Mapped[Optional[int]] = mapped_column(ForeignKey("transactions.id"), nullable=True)
+    tx_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("transactions.id", ondelete="SET NULL"), nullable=True
+    )
+    principal_tx_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("transactions.id", ondelete="SET NULL"), nullable=True
+    )
     payment_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     principal_paid: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     interest_paid: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)

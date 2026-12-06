@@ -38,6 +38,9 @@ def _ensure_schema_columns():
             ("fx_rate", "FLOAT"),
             ("exit_tag", "VARCHAR(40)"),
         ],
+        "loan_payments": [
+            ("principal_tx_id", "INTEGER"),
+        ],
     }
     with engine.begin() as conn:
         for table_name, col_defs in migrations.items():

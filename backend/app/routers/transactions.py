@@ -6,7 +6,17 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
-from app.models import Account, AdvanceItem, AdvanceSettlement, Category, Transaction
+from app.models import (
+    Account,
+    AdvanceItem,
+    AdvanceSettlement,
+    AssetTrade,
+    Category,
+    Liability,
+    LoanPayment,
+    TermDeposit,
+    Transaction,
+)
 from app.schemas import BatchReconcileRequest, TransactionCreate, TransactionUpdate
 
 router = APIRouter(prefix="/api/transactions", tags=["transactions"])
@@ -205,7 +215,31 @@ def create_transaction(payload: TransactionCreate, db: Session = Depends(get_db)
     if not acc:
         raise HTTPException(status_code=400, detail="找不到付款／來源帳戶")
 
+    acc_cur = (acc.currency or "TWD").strip().upper()
+    req_cur = payload.currency.strip().upper() if payload.currency and payload.currency.strip() else acc_cur
+    if req_cur != acc_cur:
+        raise HTTPException(
+            status_code=400,
+            detail=f"交易幣別（{req_cur}）與帳戶「{acc.name}」幣別（{acc_cur}）不符；跨幣別換匯請使用「轉帳」類型並指定不同幣別帳戶",
+        )
+
     to_acc = db.get(Account, payload.to_account_id) if payload.to_account_id else None
+    if payload.to_account_id and not to_acc:
+        raise HTTPException(status_code=400, detail="找不到轉入／目標帳戶")
+    req_to_cur: Optional[str] = None
+    if to_acc:
+        to_acc_cur = (to_acc.currency or "TWD").strip().upper()
+        req_to_cur = (
+            payload.to_currency.strip().upper()
+            if payload.to_currency and payload.to_currency.strip()
+            else to_acc_cur
+        )
+        if req_to_cur != to_acc_cur:
+            raise HTTPException(
+                status_code=400,
+                detail=f"轉入幣別（{req_to_cur}）與轉入帳戶「{to_acc.name}」幣別（{to_acc_cur}）不符",
+            )
+
     created_ids = []
 
     # Handle split advance transaction: e.g. $1200 total = personal ($300) + advances ($900)
@@ -222,7 +256,7 @@ def create_transaction(payload: TransactionCreate, db: Session = Depends(get_db)
                 account_id=acc.id,
                 category_id=payload.category_id,
                 amount=personal_amount,
-                currency=payload.currency or acc.currency,
+                currency=acc_cur,
                 invoice_no=payload.invoice_no,
                 merchant=payload.merchant,
                 member=payload.member,
@@ -244,7 +278,7 @@ def create_transaction(payload: TransactionCreate, db: Session = Depends(get_db)
                 account_id=acc.id,
                 to_account_id=adv_acc.id,
                 amount=round(sp.amount, 2),
-                currency=payload.currency or acc.currency,
+                currency=acc_cur,
                 to_amount=round(sp.amount, 2),
                 to_currency=adv_acc.currency,
                 invoice_no=payload.invoice_no,
@@ -273,7 +307,7 @@ def create_transaction(payload: TransactionCreate, db: Session = Depends(get_db)
         return {"created_ids": created_ids, "split_count": len(payload.advance_splits)}
 
     # Standard single transaction
-    is_cross = bool(payload.tx_type == "transfer" and to_acc and acc.currency != to_acc.currency)
+    is_cross = bool(payload.tx_type == "transfer" and to_acc and acc_cur != (to_acc.currency or "TWD").strip().upper())
     to_amount = payload.to_amount
     if payload.tx_type in ("transfer", "advance_out", "advance_reimburse", "advance_settle") and to_acc:
         if to_amount is None and not is_cross:
@@ -286,9 +320,9 @@ def create_transaction(payload: TransactionCreate, db: Session = Depends(get_db)
         to_account_id=to_acc.id if to_acc else None,
         category_id=payload.category_id,
         amount=round(payload.amount, 2),
-        currency=payload.currency or acc.currency,
+        currency=acc_cur,
         to_amount=round(to_amount, 2) if to_amount is not None else None,
-        to_currency=payload.to_currency or (to_acc.currency if to_acc else None),
+        to_currency=req_to_cur,
         fx_rate=payload.fx_rate,
         invoice_no=payload.invoice_no,
         merchant=payload.merchant,
@@ -316,10 +350,122 @@ def update_transaction(tx_id: int, payload: TransactionUpdate, db: Session = Dep
     if not tx:
         raise HTTPException(status_code=404, detail="找不到交易紀錄")
     data = payload.model_dump(exclude_unset=True)
+
+    linked_adv = list(db.scalars(select(AdvanceItem).where(AdvanceItem.source_tx_id == tx_id)).all())
+    linked_settlements = list(
+        db.scalars(select(AdvanceSettlement).where(AdvanceSettlement.settlement_tx_id == tx_id)).all()
+    )
+
+    if linked_settlements:
+        if "amount" in data and data["amount"] is not None and abs(float(data["amount"]) - float(tx.amount)) > 0.005:
+            raise HTTPException(
+                status_code=400,
+                detail="此交易為代墊核銷收回紀錄，請先刪除還原核銷後再重新核銷，勿直接修改金額",
+            )
+        if "tx_type" in data and data["tx_type"] != tx.tx_type:
+            raise HTTPException(
+                status_code=400,
+                detail="此交易為代墊核銷收回紀錄，無法變更交易類型",
+            )
+        # Preserve linked receivable account if UI sends null for non-transfer types
+        if "to_account_id" in data and data["to_account_id"] is None:
+            data.pop("to_account_id", None)
+            data.pop("to_currency", None)
+            data.pop("to_amount", None)
+
+    if linked_adv:
+        if "tx_type" in data and data["tx_type"] not in ("advance_out", "advance_reimburse"):
+            raise HTTPException(
+                status_code=400,
+                detail="此交易關聯至代墊項目，無法變更為非代墊交易類型",
+            )
+        if "amount" in data and data["amount"] is not None:
+            new_amt = round(float(data["amount"]), 2)
+            if new_amt <= 0:
+                raise HTTPException(status_code=400, detail="代墊交易金額必須大於 0")
+            if len(linked_adv) > 1:
+                raise HTTPException(status_code=400, detail="此交易關聯多筆代墊項目，無法直接修改金額")
+            adv_item = linked_adv[0]
+            if new_amt < adv_item.settled_amount - 0.01:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"新金額（{new_amt:g}）不可小於已核銷金額（{adv_item.settled_amount:g}）",
+                )
+        # Preserve linked receivable account if UI sends null for non-transfer types
+        if "to_account_id" in data and data["to_account_id"] is None:
+            data.pop("to_account_id", None)
+            data.pop("to_currency", None)
+            data.pop("to_amount", None)
+
+    # Validate account & currency consistency before mutating
+    next_acc_id = data["account_id"] if "account_id" in data else tx.account_id
+    next_to_acc_id = data["to_account_id"] if "to_account_id" in data else tx.to_account_id
+    target_acc = db.get(Account, next_acc_id) if next_acc_id else None
+    if next_acc_id and not target_acc:
+        raise HTTPException(status_code=400, detail="找不到付款／來源帳戶")
+    target_to_acc = db.get(Account, next_to_acc_id) if next_to_acc_id else None
+    if next_to_acc_id and not target_to_acc:
+        raise HTTPException(status_code=400, detail="找不到轉入／目標帳戶")
+
+    if target_acc:
+        acc_cur = (target_acc.currency or "TWD").strip().upper()
+        raw_cur = data["currency"] if ("currency" in data and data["currency"]) else tx.currency
+        next_cur = (raw_cur or acc_cur).strip().upper()
+        if next_cur != acc_cur:
+            raise HTTPException(
+                status_code=400,
+                detail=f"交易幣別（{next_cur}）與帳戶「{target_acc.name}」幣別（{acc_cur}）不符",
+            )
+        data["currency"] = acc_cur
+
+    if target_to_acc:
+        to_acc_cur = (target_to_acc.currency or "TWD").strip().upper()
+        raw_to_cur = data["to_currency"] if ("to_currency" in data and data["to_currency"]) else tx.to_currency
+        next_to_cur = (raw_to_cur or to_acc_cur).strip().upper()
+        if next_to_cur != to_acc_cur:
+            raise HTTPException(
+                status_code=400,
+                detail=f"轉入幣別（{next_to_cur}）與轉入帳戶「{target_to_acc.name}」幣別（{to_acc_cur}）不符",
+            )
+        data["to_currency"] = to_acc_cur
+
     for k, v in data.items():
+        if k == "amount" and v is not None:
+            v = round(float(v), 2)
+        elif k == "to_amount" and v is not None:
+            v = round(float(v), 2)
         setattr(tx, k, v)
-    if tx.tx_type == "transfer" and tx.to_account_id and tx.to_amount is None and not tx.is_cross_currency:
-        tx.to_amount = tx.amount
+
+    tx.is_cross_currency = bool(
+        target_acc
+        and target_to_acc
+        and (target_acc.currency or "TWD").strip().upper()
+        != (target_to_acc.currency or "TWD").strip().upper()
+    )
+    if (
+        tx.tx_type in ("transfer", "advance_out", "advance_reimburse", "advance_settle")
+        and tx.to_account_id
+        and not tx.is_cross_currency
+    ):
+        if "to_amount" not in data or data.get("to_amount") is None or tx.tx_type in ("advance_out", "advance_reimburse"):
+            tx.to_amount = round(float(tx.amount), 2)
+
+    # Sync linked AdvanceItem(s) after validating
+    if linked_adv:
+        if "amount" in data and data["amount"] is not None:
+            adv_item = linked_adv[0]
+            adv_item.amount = round(float(tx.amount), 2)
+            if adv_item.settled_amount <= 0.01:
+                adv_item.settled_amount = 0.0
+                adv_item.status = "open"
+            elif (adv_item.amount - adv_item.settled_amount) <= 0.01:
+                adv_item.status = "settled"
+            else:
+                adv_item.status = "partial"
+        if "occurred_at" in data and data["occurred_at"] is not None:
+            for item in linked_adv:
+                item.occurred_at = tx.occurred_at
+
     db.commit()
     tx_loaded = db.scalar(
         select(Transaction)
@@ -345,6 +491,33 @@ def delete_transaction(tx_id: int, db: Session = Depends(get_db)):
     tx = db.get(Transaction, tx_id)
     if not tx:
         raise HTTPException(status_code=404, detail="找不到交易紀錄")
+
+    # Prevent deleting cash transactions linked to an AssetTrade directly from ledger list
+    linked_trade = db.scalar(select(AssetTrade).where(AssetTrade.linked_tx_id == tx_id).limit(1))
+    if linked_trade is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="此交易關聯至投資交易紀錄，請至「投資理財」頁刪除該筆投資交易（系統會同步刪除關聯現金流水）",
+        )
+
+    # Prevent deleting cash transactions linked to a TermDeposit directly from ledger list
+    linked_deposit = db.scalar(
+        select(TermDeposit)
+        .where(
+            or_(
+                TermDeposit.open_tx_id == tx_id,
+                TermDeposit.redeem_tx_id == tx_id,
+                TermDeposit.interest_tx_id == tx_id,
+            )
+        )
+        .limit(1)
+    )
+    if linked_deposit is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="此交易關聯至定存單紀錄，請至「投資理財 → 定存」頁刪除該筆定存單（系統會同步清除關聯流水）",
+        )
+
     # Check if linked to advance items (as source advance_out / advance_reimburse tx)
     linked_adv = list(db.scalars(select(AdvanceItem).where(AdvanceItem.source_tx_id == tx_id)).all())
     for item in linked_adv:
@@ -393,6 +566,70 @@ def delete_transaction(tx_id: int, db: Session = Depends(get_db)):
                 adv_item.status = "partial"
             reverted_advances += 1
 
+    # Handle loan payment transactions (interest tx and/or principal tx)
+    linked_loan_payments = list(
+        db.scalars(
+            select(LoanPayment).where(
+                or_(LoanPayment.tx_id == tx_id, LoanPayment.principal_tx_id == tx_id)
+            )
+        ).all()
+    )
+    # Legacy fallback for pre-migration principal balance_adjust rows whose principal_tx_id was not stored
+    if not linked_loan_payments and tx.source == "loan_payment" and tx.tx_type == "balance_adjust":
+        tx_abs = round(abs(float(tx.amount)), 2)
+        legacy_candidates = list(
+            db.scalars(
+                select(LoanPayment)
+                .options(joinedload(LoanPayment.liability))
+                .where(
+                    LoanPayment.principal_tx_id.is_(None),
+                    LoanPayment.payment_date == tx.occurred_at.date(),
+                )
+            ).all()
+        )
+        for cand in legacy_candidates:
+            if abs(float(cand.principal_paid) - tx_abs) <= 0.02 and (
+                not cand.liability or (tx.note and cand.liability.name in tx.note)
+            ):
+                linked_loan_payments.append(cand)
+                break
+
+    restored_principal = 0.0
+    for lp in linked_loan_payments:
+        is_principal_tx = (
+            lp.principal_tx_id == tx_id
+            or (lp.principal_tx_id is None and tx.tx_type == "balance_adjust")
+        )
+        is_interest_tx = lp.tx_id == tx_id and (lp.principal_tx_id != tx_id or tx.tx_type == "expense")
+
+        if is_principal_tx and lp.principal_paid > 0.01:
+            lb = db.get(Liability, lp.liability_id)
+            if lb:
+                lb.remaining_principal = round(
+                    min(float(lb.principal_total), float(lb.remaining_principal) + float(lp.principal_paid)),
+                    2,
+                )
+                if lb.remaining_principal > 0.01:
+                    lb.is_active = True
+                restored_principal = round(restored_principal + float(lp.principal_paid), 2)
+            lp.principal_paid = 0.0
+            lp.principal_tx_id = None
+            if lp.tx_id == tx_id:
+                lp.tx_id = None
+
+        if is_interest_tx:
+            lp.interest_paid = 0.0
+            if lp.tx_id == tx_id:
+                lp.tx_id = None
+
+        if lp.principal_paid <= 0.01 and lp.interest_paid <= 0.01 and lp.tx_id is None and lp.principal_tx_id is None:
+            db.delete(lp)
+
+    db.flush()
     db.delete(tx)
     db.commit()
-    return {"deleted": tx_id, "reverted_advances": reverted_advances}
+    return {
+        "deleted": tx_id,
+        "reverted_advances": reverted_advances,
+        "restored_principal": restored_principal,
+    }

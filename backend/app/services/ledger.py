@@ -1,12 +1,61 @@
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+import json
 from typing import Any, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import get_default_baseline_date
-from app.models import Account, AppSetting, Category, Transaction
+from app.models import Account, AppSetting, Category, ManualValuation, Transaction
+
+DEFAULT_ANALYTICS_FX_RATES: dict[str, float] = {
+    "TWD": 1.0,
+    "USD": 32.0,
+    "CNY": 4.45,
+    "JPY": 0.21,
+}
+
+
+def _to_dec(val: Any) -> Decimal:
+    return Decimal(str(val or 0.0))
+
+
+def _dec_round2(val: Decimal) -> float:
+    return float(val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def get_fx_rates_to_twd(db: Session) -> dict[str, float]:
+    """Resolve latest currency -> TWD exchange rates from wealth settings & manual valuations."""
+    rates: dict[str, float] = dict(DEFAULT_ANALYTICS_FX_RATES)
+    setting = db.get(AppSetting, "wealth_currencies")
+    if setting and setting.value:
+        try:
+            data = json.loads(setting.value)
+            if isinstance(data, list):
+                for item in data:
+                    if not isinstance(item, dict) or not item.get("code"):
+                        continue
+                    code = str(item["code"]).strip().upper()
+                    fx = float(item.get("default_fx_rate") or 0.0)
+                    if code and fx > 0:
+                        rates[code] = fx
+        except Exception:
+            pass
+
+    val_rows = db.scalars(
+        select(ManualValuation)
+        .where(ManualValuation.target_type == "fx_rate")
+        .order_by(ManualValuation.valuation_date.asc(), ManualValuation.id.asc())
+    ).all()
+    for r in val_rows:
+        code = (r.target_code or "").strip().upper()
+        if code and float(r.unit_price_or_rate or 0.0) > 0:
+            rates[code] = float(r.unit_price_or_rate)
+
+    rates["TWD"] = 1.0
+    return rates
 
 
 def get_baseline_date(db: Session) -> date:
@@ -19,19 +68,19 @@ def get_baseline_date(db: Session) -> date:
     return date.fromisoformat(get_default_baseline_date())
 
 
-def compute_account_balances(db: Session) -> list[dict[str, Any]]:
+def compute_account_balances(db: Session, as_of: Optional[date] = None) -> list[dict[str, Any]]:
     global_baseline = get_baseline_date(db)
     accounts = list(
         db.scalars(select(Account).order_by(Account.sort_order.asc(), Account.name.asc())).all()
     )
     acc_map = {a.id: a for a in accounts}
-    balances = {a.id: float(a.opening_balance or 0.0) for a in accounts}
+    balances = {a.id: _to_dec(a.opening_balance) for a in accounts}
     effective_dates = {a.id: (a.opening_date or global_baseline) for a in accounts}
     tx_since_baseline = defaultdict(int)
     tx_total = defaultdict(int)
     tx_up_to_today = defaultdict(int)
     unreconciled_up_to_today = defaultdict(int)
-    today = date.today()
+    today = as_of or date.today()
 
     # Fetch lightweight tuples for fast aggregation across 6,700+ rows
     rows = db.execute(
@@ -63,25 +112,27 @@ def compute_account_balances(db: Session) -> list[dict[str, Any]]:
                 if not is_rec:
                     unreconciled_up_to_today[to_acc_id] += 1
 
-        if acc_id in acc_map and tx_date >= effective_dates[acc_id]:
+        if acc_id in acc_map and is_upto_today and tx_date >= effective_dates[acc_id]:
             tx_since_baseline[acc_id] += 1
+            amt_dec = _to_dec(amount)
             if tx_type == "income":
-                balances[acc_id] += amount
+                balances[acc_id] += amt_dec
             elif tx_type == "expense":
-                balances[acc_id] -= amount
+                balances[acc_id] -= amt_dec
             elif tx_type in ("transfer", "advance_out", "advance_reimburse", "advance_settle"):
-                balances[acc_id] -= amount
+                balances[acc_id] -= amt_dec
             elif tx_type in ("balance_adjust", "liability_adjust", "receivable_adjust"):
-                balances[acc_id] += amount
+                balances[acc_id] += amt_dec
 
-        if to_acc_id in acc_map and tx_date >= effective_dates[to_acc_id]:
+        if to_acc_id in acc_map and is_upto_today and tx_date >= effective_dates[to_acc_id]:
             tx_since_baseline[to_acc_id] += 1
             if tx_type in ("transfer", "advance_out", "advance_reimburse", "advance_settle"):
                 if is_cross and to_amount is None:
                     # Skip raw amount on historical cross-currency transfers without target amount
                     pass
                 else:
-                    balances[to_acc_id] += (to_amount if to_amount is not None else amount)
+                    in_dec = _to_dec(to_amount if to_amount is not None else amount)
+                    balances[to_acc_id] += in_dec
 
     result = []
     for a in accounts:
@@ -91,9 +142,9 @@ def compute_account_balances(db: Session) -> list[dict[str, Any]]:
                 "name": a.name,
                 "account_type": a.account_type,
                 "currency": a.currency,
-                "opening_balance": round(float(a.opening_balance or 0.0), 2),
+                "opening_balance": _dec_round2(_to_dec(a.opening_balance)),
                 "opening_date": effective_dates[a.id],
-                "current_balance": round(balances[a.id], 2),
+                "current_balance": _dec_round2(balances[a.id]),
                 "tx_count_since_baseline": tx_since_baseline[a.id],
                 "total_tx_count": tx_total[a.id],
                 "tx_count_up_to_today": tx_up_to_today[a.id],
@@ -205,8 +256,25 @@ def compute_analytics(
 
     if currency != "ALL":
         rows = [tx for tx in all_rows if (tx.currency or "TWD") == currency]
+        fx_rates: dict[str, float] = {}
     else:
         rows = all_rows
+        fx_rates = get_fx_rates_to_twd(db)
+
+    fx_rates_used: dict[str, float] = {}
+
+    def _effective_amount(tx: Transaction) -> float:
+        if currency != "ALL":
+            return float(tx.amount)
+        tx_cur = (tx.currency or "TWD").strip().upper()
+        if tx_cur == "TWD":
+            rate = 1.0
+        elif tx.fx_rate and float(tx.fx_rate) > 0:
+            rate = float(tx.fx_rate)
+        else:
+            rate = fx_rates.get(tx_cur, 1.0)
+        fx_rates_used[tx_cur] = rate
+        return float(tx.amount) * rate
 
     total_income = 0.0
     total_expense = 0.0
@@ -217,38 +285,49 @@ def compute_analytics(
     trend_map: dict[str, dict[str, float]] = defaultdict(lambda: {"income": 0.0, "expense": 0.0})
     exp_parent_map: dict[str, dict[str, Any]] = {}
     inc_parent_map: dict[str, dict[str, Any]] = {}
-    expense_txs: list[Transaction] = []
+    expense_txs: list[tuple[Transaction, float]] = []
+    by_currency_raw: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {"income": 0.0, "expense": 0.0, "tx_count": 0}
+    )
 
     for tx in rows:
         cat = tx.category
         is_adv = bool(cat and cat.is_advance_related)
+        eff_amt = _effective_amount(tx)
         if exclude_advances and is_adv:
             if tx.tx_type == "expense":
-                excluded_adv_expense += tx.amount
+                excluded_adv_expense += eff_amt
             else:
-                excluded_adv_income += tx.amount
+                excluded_adv_income += eff_amt
             continue
 
         tx_count += 1
+        tx_cur = (tx.currency or "TWD").strip().upper()
+        by_currency_raw[tx_cur]["tx_count"] += 1
+        if tx.tx_type == "income":
+            by_currency_raw[tx_cur]["income"] += float(tx.amount)
+        else:
+            by_currency_raw[tx_cur]["expense"] += float(tx.amount)
+
         bkey = _bucket_key(tx.occurred_at, granularity)
         parent_name = cat.parent_name if cat else "未分類"
         child_name = cat.name if cat else "未分類"
         cat_id = cat.id if cat else None
 
         if tx.tx_type == "income":
-            total_income += tx.amount
-            trend_map[bkey]["income"] += tx.amount
+            total_income += eff_amt
+            trend_map[bkey]["income"] += eff_amt
             target_map = inc_parent_map
         else:
-            total_expense += tx.amount
-            trend_map[bkey]["expense"] += tx.amount
+            total_expense += eff_amt
+            trend_map[bkey]["expense"] += eff_amt
             target_map = exp_parent_map
-            expense_txs.append(tx)
+            expense_txs.append((tx, eff_amt))
 
         if parent_name not in target_map:
             target_map[parent_name] = {"parent_name": parent_name, "total": 0.0, "count": 0, "children": {}}
         p_entry = target_map[parent_name]
-        p_entry["total"] += tx.amount
+        p_entry["total"] += eff_amt
         p_entry["count"] += 1
 
         c_key = (cat_id, child_name)
@@ -259,7 +338,7 @@ def compute_analytics(
                 "total": 0.0,
                 "count": 0,
             }
-        p_entry["children"][c_key]["total"] += tx.amount
+        p_entry["children"][c_key]["total"] += eff_amt
         p_entry["children"][c_key]["count"] += 1
 
     net_savings = total_income - total_expense
@@ -298,14 +377,15 @@ def compute_analytics(
         exp = round(trend_map[period]["expense"], 2)
         trend.append({"period": period, "income": inc, "expense": exp, "net": round(inc - exp, 2)})
 
-    # Top 10 largest expenses
+    # Top 10 largest expenses (sorted by converted TWD amount when currency == ALL)
     top_expenses = []
-    for tx in sorted(expense_txs, key=lambda x: x.amount, reverse=True)[:10]:
+    for tx, eff_amt in sorted(expense_txs, key=lambda pair: pair[1], reverse=True)[:10]:
         top_expenses.append(
             {
                 "id": tx.id,
                 "occurred_at": tx.occurred_at.isoformat(),
                 "amount": round(tx.amount, 2),
+                "amount_twd": round(eff_amt, 2) if currency == "ALL" else None,
                 "currency": tx.currency,
                 "account_name": tx.account.name if tx.account else "",
                 "parent_category": tx.category.parent_name if tx.category else "未分類",
@@ -330,10 +410,11 @@ def compute_analytics(
         for tx in c_rows:
             if exclude_advances and tx.category and tx.category.is_advance_related:
                 continue
+            c_eff = _effective_amount(tx)
             if tx.tx_type == "income":
-                c_inc += tx.amount
+                c_inc += c_eff
             else:
-                c_exp += tx.amount
+                c_exp += c_eff
         c_net = c_inc - c_exp
         c_rate = round((c_net / c_inc) * 100.0, 2) if c_inc > 0.01 else 0.0
         compare_data = {
@@ -349,6 +430,16 @@ def compute_analytics(
             "savings_delta_pct": _pct_change(net_savings, c_net),
         }
 
+    by_currency = {
+        cur: {
+            "income": round(vals["income"], 2),
+            "expense": round(vals["expense"], 2),
+            "net_savings": round(vals["income"] - vals["expense"], 2),
+            "tx_count": vals["tx_count"],
+        }
+        for cur, vals in sorted(by_currency_raw.items())
+    }
+
     return {
         "range": {
             "start_date": start_date.isoformat(),
@@ -356,6 +447,8 @@ def compute_analytics(
             "span_days": span_days,
             "granularity": granularity,
             "currency": currency,
+            "display_currency": "TWD" if currency == "ALL" else currency,
+            "is_fx_converted": currency == "ALL",
             "exclude_advances": exclude_advances,
         },
         "data_bounds": {
@@ -363,6 +456,8 @@ def compute_analytics(
             "max_date": max_dt.date().isoformat() if max_dt else None,
         },
         "currency_counts": dict(currency_counts),
+        "fx_rates_used": fx_rates_used if currency == "ALL" else {},
+        "by_currency": by_currency,
         "kpis": {
             "total_income": round(total_income, 2),
             "total_expense": round(total_expense, 2),

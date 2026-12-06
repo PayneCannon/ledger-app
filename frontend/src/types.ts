@@ -102,6 +102,8 @@ export interface AnalyticsSummary {
     span_days: number
     granularity: string
     currency: string
+    display_currency?: string
+    is_fx_converted?: boolean
     exclude_advances: boolean
   }
   data_bounds: {
@@ -109,6 +111,11 @@ export interface AnalyticsSummary {
     max_date: string | null
   }
   currency_counts: Record<string, number>
+  fx_rates_used?: Record<string, number>
+  by_currency?: Record<
+    string,
+    { income: number; expense: number; net_savings: number; tx_count: number }
+  >
   kpis: {
     total_income: number
     total_expense: number
@@ -138,6 +145,7 @@ export interface AnalyticsSummary {
     id: number
     occurred_at: string
     amount: number
+    amount_twd?: number | null
     currency: string
     account_name: string
     parent_category: string

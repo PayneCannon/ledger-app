@@ -337,7 +337,7 @@ export function DashboardPage({ onDrilldown, refreshKey }: DashboardPageProps) {
               <option value="TWD">幣別：TWD ({data?.currency_counts.TWD ?? 0}筆)</option>
               <option value="CNY">幣別：CNY ({data?.currency_counts.CNY ?? 0}筆)</option>
               <option value="USD">幣別：USD ({data?.currency_counts.USD ?? 0}筆)</option>
-              <option value="ALL">幣別：全部混合</option>
+              <option value="ALL">幣別：全部（換算 TWD）</option>
             </select>
           </div>
         </div>
