@@ -147,3 +147,22 @@ def test_default_baseline_date_is_not_hardcoded(monkeypatch):
 
     monkeypatch.setenv("LEDGER_BASELINE_DATE", "2025-05-01")
     assert get_default_baseline_date() == "2025-05-01"
+
+
+def test_windows_bat_scripts_have_crlf_no_bom_and_gitattributes():
+    """Windows .bat scripts with UTF-8 must use CRLF without BOM and declare eol=crlf for GitHub ZIP downloads."""
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    gitattributes = repo_root / ".gitattributes"
+    assert gitattributes.is_file(), ".gitattributes is required so GitHub Download ZIP exports CRLF .bat files"
+    attr_text = gitattributes.read_text(encoding="utf-8")
+    assert "*.bat text eol=crlf" in attr_text
+
+    bat_files = sorted((repo_root / "scripts").glob("*.bat"))
+    assert len(bat_files) > 0
+    for bat in bat_files:
+        raw = bat.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"{bat.name} must not have UTF-8 BOM"
+        assert b"\r\n" in raw, f"{bat.name} must use CRLF line endings"
+        assert b"\n" not in raw.replace(b"\r\n", b""), f"{bat.name} contains bare LF line endings"

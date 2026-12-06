@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 chcp 65001 >nul
 set "SHORTCUT=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\個人本地記帳系統.lnk"
 if exist "%SHORTCUT%" (
