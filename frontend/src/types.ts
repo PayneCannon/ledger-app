@@ -112,6 +112,8 @@ export interface AnalyticsSummary {
   }
   currency_counts: Record<string, number>
   fx_rates_used?: Record<string, number>
+  missing_fx_currencies?: string[]
+  warnings?: string[]
   by_currency?: Record<
     string,
     { income: number; expense: number; net_savings: number; tx_count: number }

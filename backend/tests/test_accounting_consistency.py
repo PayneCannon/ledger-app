@@ -586,3 +586,276 @@ def test_telegram_undo_rejects_partially_settled_advance_without_orphan(
     assert adv_item.source_tx_id == atx_id
     assert adv_item.settled_amount == 300.0
     assert adv_item.status == "partial"
+
+
+# ---------------------------------------------------------------------------
+# 9. Wealth-linked transactions (AssetTrade / TermDeposit / LoanPayment):
+#    PUT forbids amount/account_id/to_account_id/tx_type/occurred_at, allows note only
+# ---------------------------------------------------------------------------
+
+
+def test_put_wealth_linked_transactions_only_allows_note(
+    client: TestClient, seeded_db: Session
+):
+    bank_id = _create_account(client, "理財扣款銀", "bank", "TWD", 500000.0)
+    other_bank_id = _create_account(client, "備用銀行", "bank", "TWD", 100000.0)
+
+    # A. AssetTrade linked tx
+    asset_id = client.post(
+        "/api/wealth/assets",
+        json={"symbol": "0056", "name": "元大高股息"},
+        headers=HEADERS,
+    ).json()["id"]
+    trade_tx_id = client.post(
+        "/api/wealth/trades",
+        json={
+            "asset_id": asset_id,
+            "cash_account_id": bank_id,
+            "trade_date": "2026-11-11",
+            "trade_type": "buy",
+            "quantity": 100,
+            "unit_price": 35,
+        },
+        headers=HEADERS,
+    ).json()["linked_tx_id"]
+
+    # B. TermDeposit linked txs (open, redeem, interest)
+    dep_res = client.post(
+        "/api/wealth/deposits",
+        json={
+            "bank_name": "台銀",
+            "name": "一年期定存",
+            "currency": "TWD",
+            "principal": 50000.0,
+            "annual_rate": 1.7,
+            "start_date": "2026-01-10",
+            "linked_account_id": bank_id,
+            "sync_cash_tx": True,
+        },
+        headers=HEADERS,
+    )
+    assert dep_res.status_code == 200, dep_res.text
+    dep_id = dep_res.json()["id"]
+    dep_open_tx_id = dep_res.json()["open_tx_id"]
+
+    redeem_res = client.post(
+        f"/api/wealth/deposits/{dep_id}/redeem",
+        json={
+            "redeem_date": "2026-11-12",
+            "interest_earned": 850.0,
+            "deposit_account_id": bank_id,
+            "sync_cash_tx": True,
+        },
+        headers=HEADERS,
+    )
+    assert redeem_res.status_code == 200, redeem_res.text
+    dep_redeem_tx_id = redeem_res.json()["redeem_tx_id"]
+    dep_interest_tx_id = redeem_res.json()["interest_tx_id"]
+
+    # C. LoanPayment linked txs (interest + principal)
+    loan_id = client.post(
+        "/api/wealth/liabilities",
+        json={"name": "車貸", "principal_total": 300000.0, "start_date": "2026-01-01"},
+        headers=HEADERS,
+    ).json()["id"]
+    pay_res = client.post(
+        f"/api/wealth/liabilities/{loan_id}/payments",
+        json={
+            "payment_date": "2026-11-15",
+            "principal_paid": 5000.0,
+            "interest_paid": 600.0,
+            "cash_account_id": bank_id,
+        },
+        headers=HEADERS,
+    ).json()
+    loan_int_tx_id = pay_res["tx_id"]
+    loan_pr_tx_id = pay_res["principal_tx_id"]
+
+    linked_tx_ids = [
+        trade_tx_id,
+        dep_open_tx_id,
+        dep_redeem_tx_id,
+        dep_interest_tx_id,
+        loan_int_tx_id,
+        loan_pr_tx_id,
+    ]
+    assert all(tid is not None for tid in linked_tx_ids)
+
+    forbidden_payloads = [
+        {"amount": 9999.0},
+        {"account_id": other_bank_id},
+        {"to_account_id": other_bank_id},
+        {"tx_type": "expense"},
+        {"occurred_at": "2026-11-25T09:00:00"},
+        {"note": "含禁止欄位", "amount": 123.0},
+    ]
+
+    for tid in linked_tx_ids:
+        before = seeded_db.get(Transaction, tid)
+        orig_amount = before.amount
+        orig_acc = before.account_id
+        orig_to_acc = before.to_account_id
+        orig_type = before.tx_type
+        orig_dt = before.occurred_at
+
+        for bad_body in forbidden_payloads:
+            r_bad = client.put(f"/api/transactions/{tid}", json=bad_body, headers=HEADERS)
+            assert r_bad.status_code == 400, f"tx={tid} body={bad_body} got {r_bad.status_code}"
+
+        seeded_db.refresh(before)
+        assert before.amount == orig_amount
+        assert before.account_id == orig_acc
+        assert before.to_account_id == orig_to_acc
+        assert before.tx_type == orig_type
+        assert before.occurred_at == orig_dt
+
+        # Modifying `note` alone MUST succeed
+        r_ok = client.put(
+            f"/api/transactions/{tid}",
+            json={"note": f"已核對備註 #{tid}"},
+            headers=HEADERS,
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        assert r_ok.json()["note"] == f"已核對備註 #{tid}"
+
+
+# ---------------------------------------------------------------------------
+# 10. Analytics currency=ALL warns & skips missing FX rates (never uses 1.0)
+# ---------------------------------------------------------------------------
+
+
+def test_analytics_all_warns_and_skips_missing_fx_rate(
+    client: TestClient, seeded_db: Session
+):
+    twd_id = _create_account(client, "警告台幣", "bank", "TWD", 10000.0)
+    eur_id = _create_account(client, "歐元現金", "cash", "EUR", 200.0)
+    cat_id = _get_expense_cat_id(seeded_db)
+
+    assert (
+        client.post(
+            "/api/transactions",
+            json={
+                "occurred_at": "2026-11-10T12:00:00",
+                "tx_type": "expense",
+                "account_id": twd_id,
+                "category_id": cat_id,
+                "amount": 1000.0,
+                "currency": "TWD",
+            },
+            headers=HEADERS,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/transactions",
+            json={
+                "occurred_at": "2026-11-12T12:00:00",
+                "tx_type": "expense",
+                "account_id": eur_id,
+                "category_id": cat_id,
+                "amount": 50.0,
+                "currency": "EUR",
+            },
+            headers=HEADERS,
+        ).status_code
+        == 200
+    )
+
+    resp = client.get(
+        "/api/analytics/summary",
+        params={
+            "start_date": "2026-11-01",
+            "end_date": "2026-11-30",
+            "currency": "ALL",
+            "exclude_advances": "false",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    # Must NOT treat 50 EUR as 50 TWD (1.0)
+    assert data["kpis"]["total_expense"] == 1000.0
+    assert data["missing_fx_currencies"] == ["EUR"]
+    assert "EUR" not in data["fx_rates_used"]
+    assert len(data["warnings"]) == 1
+    assert "EUR" in data["warnings"][0]
+    assert data["by_currency"]["EUR"]["expense"] == 50.0
+
+    # Once an EUR FX rate is configured, warning disappears and EUR is converted properly
+    seeded_db.add(
+        ManualValuation(
+            valuation_date=date(2026, 11, 1),
+            target_type="fx_rate",
+            target_code="EUR",
+            unit_price_or_rate=35.0,
+        )
+    )
+    seeded_db.commit()
+
+    resp2 = client.get(
+        "/api/analytics/summary",
+        params={
+            "start_date": "2026-11-01",
+            "end_date": "2026-11-30",
+            "currency": "ALL",
+            "exclude_advances": "false",
+        },
+    )
+    assert resp2.status_code == 200
+    data2 = resp2.json()
+    assert data2["kpis"]["total_expense"] == 2750.0
+    assert data2["missing_fx_currencies"] == []
+    assert data2["warnings"] == []
+    assert data2["fx_rates_used"]["EUR"] == 35.0
+
+
+# ---------------------------------------------------------------------------
+# 11. First startup persists a fixed baseline_date once into app_settings
+# ---------------------------------------------------------------------------
+
+
+def test_lifespan_persists_baseline_date_once_on_first_startup(monkeypatch):
+    import asyncio
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    import app.main as main_module
+    from app.database import Base
+    from app.models import AppSetting
+
+    eng = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestSession = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+
+    async def _noop_bg_loop():
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main_module, "engine", eng)
+    monkeypatch.setattr(main_module, "SessionLocal", TestSession)
+    monkeypatch.setattr(main_module, "_background_sync_loop", _noop_bg_loop)
+
+    async def _boot_once():
+        async with main_module.lifespan(main_module.app):
+            pass
+
+    # First startup: no baseline_date in app_settings -> writes fixed date
+    monkeypatch.setenv("LEDGER_BASELINE_DATE", "2026-03-01")
+    asyncio.run(_boot_once())
+    with TestSession() as db:
+        row = db.get(AppSetting, "baseline_date")
+        assert row is not None
+        assert row.value == "2026-03-01"
+
+    # Second startup in a later month/env -> MUST NOT overwrite persisted baseline_date
+    monkeypatch.setenv("LEDGER_BASELINE_DATE", "2026-09-01")
+    asyncio.run(_boot_once())
+    with TestSession() as db:
+        row2 = db.get(AppSetting, "baseline_date")
+        assert row2 is not None
+        assert row2.value == "2026-03-01"
+
+    eng.dispose()
+

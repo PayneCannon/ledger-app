@@ -134,11 +134,31 @@ export function TransactionModal({
   const splitSum = splits.reduce((acc, s) => acc + (parseFloat(s.amount) || 0), 0)
   const personalSelfAmount = Math.round((totalNum - splitSum) * 100) / 100
 
+  const isWealthLinked = Boolean(
+    editingTx &&
+      (editingTx.source === 'portfolio_trade' ||
+        editingTx.source === 'term_deposit' ||
+        editingTx.source === 'loan_payment'),
+  )
+
   if (!open) return null
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setError(null)
+    if (isWealthLinked && editingTx) {
+      setSaving(true)
+      try {
+        await api.updateTransaction(editingTx.id, { note: note.trim() || null })
+        onSaved()
+        onClose()
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '儲存失敗')
+      } finally {
+        setSaving(false)
+      }
+      return
+    }
     if (!accountId) {
       setError('請選擇帳戶')
       return
@@ -229,6 +249,11 @@ export function TransactionModal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4 p-6">
+          {isWealthLinked && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+              此筆交易關聯至投資理財／定存／貸款紀錄，於此處僅可修改「備註」；若需變更金額、日期或帳戶，請至「投資理財」頁調整。
+            </div>
+          )}
           {error && (
             <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
               {error}

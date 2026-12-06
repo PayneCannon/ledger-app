@@ -13,6 +13,7 @@ from app.config import BASE_DIR
 from app.database import Base, SessionLocal, engine
 from app.routers import accounts, analytics, advances, invoices, sync, system, transactions, wealth
 from app.services.invoice_lottery import check_and_notify_latest_draw
+from app.services.ledger import ensure_default_baseline_date
 from app.services.telegram_sync import get_sync_config, sync_from_gas
 
 logger = logging.getLogger("ledger.background")
@@ -90,6 +91,8 @@ async def _background_sync_loop():
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
     _ensure_schema_columns()
+    with SessionLocal() as db:
+        ensure_default_baseline_date(db)
     sync_task = asyncio.create_task(_background_sync_loop())
     try:
         yield
@@ -149,16 +152,23 @@ if FRONTEND_DIST.exists():
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
-    @app.get("/{full_path:path}")
-    def serve_spa(full_path: str):
-        if full_path == "api" or full_path.startswith("api/"):
-            raise HTTPException(status_code=404, detail="API endpoint not found")
-        try:
-            target = (FRONTEND_DIST_RESOLVED / full_path).resolve()
-        except (ValueError, OSError):
-            raise HTTPException(status_code=404, detail="Not found")
-        if not target.is_relative_to(FRONTEND_DIST_RESOLVED):
-            raise HTTPException(status_code=404, detail="Not found")
-        if target.is_file():
-            return FileResponse(str(target))
-        return FileResponse(str(FRONTEND_DIST_RESOLVED / "index.html"))
+
+@app.get("/{full_path:path}")
+def serve_spa(full_path: str):
+    if full_path == "api" or full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="API endpoint not found")
+    dist_root = FRONTEND_DIST.resolve()
+    if not dist_root.is_dir():
+        raise HTTPException(status_code=404, detail="Frontend bundle not found")
+    try:
+        target = (dist_root / full_path).resolve()
+    except (ValueError, OSError):
+        raise HTTPException(status_code=404, detail="Not found")
+    if not target.is_relative_to(dist_root):
+        raise HTTPException(status_code=404, detail="Not found")
+    if target.is_file():
+        return FileResponse(str(target))
+    index_file = dist_root / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(str(index_file))

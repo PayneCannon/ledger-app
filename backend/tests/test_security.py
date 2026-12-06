@@ -5,6 +5,7 @@ import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import unquote
 
 import httpx
 import pytest
@@ -12,7 +13,8 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.main import CSRF_HEADER_NAME, CSRF_HEADER_VALUE, FRONTEND_DIST, app
+import app.main as main_module
+from app.main import CSRF_HEADER_NAME, CSRF_HEADER_VALUE, app
 from app.models import Account, AppSetting, SyncLog, Transaction
 from app.services.telegram_sync import _undo_transactions, sync_from_gas
 
@@ -24,23 +26,32 @@ async def _raw_asgi_get(raw_path: str, host: str = "127.0.0.1:8000") -> tuple[in
     """Send a raw ASGI HTTP GET without client-side path normalization (equivalent to curl --path-as-is)."""
     status_code = 0
     chunks: list[bytes] = []
+    request_sent = False
+    response_complete = asyncio.Event()
 
     scope = {
         "type": "http",
-        "asgi": {"version": "3.0"},
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
         "http_version": "1.1",
         "method": "GET",
         "scheme": "http",
-        "path": raw_path,
+        "path": unquote(raw_path),
         "raw_path": raw_path.encode("latin-1"),
+        "root_path": "",
         "query_string": b"",
         "headers": [(b"host", host.encode("latin-1"))],
         "client": ("127.0.0.1", 54321),
         "server": ("127.0.0.1", 8000),
+        "state": {},
     }
 
     async def receive():
-        return {"type": "http.request", "body": b"", "more_body": False}
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await response_complete.wait()
+        return {"type": "http.disconnect"}
 
     async def send(message):
         nonlocal status_code
@@ -48,6 +59,8 @@ async def _raw_asgi_get(raw_path: str, host: str = "127.0.0.1:8000") -> tuple[in
             status_code = message["status"]
         elif message["type"] == "http.response.body":
             chunks.append(message.get("body", b""))
+            if not message.get("more_body", False):
+                response_complete.set()
 
     await app(scope, receive, send)
     return status_code, b"".join(chunks)
@@ -58,16 +71,39 @@ async def _raw_asgi_get(raw_path: str, host: str = "127.0.0.1:8000") -> tuple[in
 # ---------------------------------------------------------------------------
 
 
-def test_path_traversal_blocked_raw_and_encoded(client):
-    """Ensure ../../data/ledger.db and %2e%2e traversal cannot download files outside frontend/dist."""
-    assert FRONTEND_DIST.exists(), "frontend/dist must exist to verify SPA route protection"
+def test_path_traversal_blocked_raw_and_encoded(client, tmp_path: Path, monkeypatch):
+    """Ensure ../../data/ledger.db, %2e%2e, backslash, and prefix-collision traversals cannot escape dist."""
+    # Build an isolated fake project layout inside tmp_path so the test never depends on repo dist or real DB
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "ledger.db").write_bytes(b"SQLite format 3\x00fake-secret-db")
+
+    backend_app_dir = tmp_path / "backend" / "app"
+    backend_app_dir.mkdir(parents=True)
+    (backend_app_dir / "main.py").write_bytes(b"# FastAPI secret source")
+
+    dist_dir = tmp_path / "frontend" / "dist"
+    dist_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_bytes(b"<!doctype html><html><body>TMP SPA</body></html>")
+    (dist_dir / "favicon.ico").write_bytes(b"TMP-FAVICON")
+
+    sibling_secret_dir = tmp_path / "frontend" / "dist_secret"
+    sibling_secret_dir.mkdir(parents=True)
+    (sibling_secret_dir / "leak.txt").write_bytes(b"PREFIX_COLLISION_SECRET")
+
+    monkeypatch.setattr(main_module, "FRONTEND_DIST", dist_dir)
+    monkeypatch.setattr(main_module, "FRONTEND_DIST_RESOLVED", dist_dir.resolve())
 
     # 1. Raw unnormalized path (like `curl --path-as-is http://127.0.0.1:8000/../../data/ledger.db`)
     status_raw, body_raw = asyncio.run(_raw_asgi_get("/../../data/ledger.db"))
     assert status_raw == 404
     assert not body_raw.startswith(b"SQLite format 3")
 
-    # 2. Percent-encoded traversal (`/%2e%2e/%2e%2e/data/ledger.db`)
+    # 2. Percent-encoded traversal via both raw ASGI and TestClient (`/%2e%2e/%2e%2e/data/ledger.db`)
+    status_enc_raw, body_enc_raw = asyncio.run(_raw_asgi_get("/%2e%2e/%2e%2e/data/ledger.db"))
+    assert status_enc_raw == 404
+    assert not body_enc_raw.startswith(b"SQLite format 3")
+
     resp_encoded = client.get("/%2e%2e/%2e%2e/data/ledger.db")
     assert resp_encoded.status_code == 404
     assert not resp_encoded.content.startswith(b"SQLite format 3")
@@ -77,19 +113,28 @@ def test_path_traversal_blocked_raw_and_encoded(client):
     assert status_win == 404
     assert not body_win.startswith(b"SQLite format 3")
 
-    # 4. Also verify another parent file (backend/app/main.py) cannot be leaked
+    # 4. Sibling prefix-collision traversal (dist_secret starts with dist)
+    status_sib, body_sib = asyncio.run(_raw_asgi_get("/../dist_secret/leak.txt"))
+    assert status_sib == 404
+    assert b"PREFIX_COLLISION_SECRET" not in body_sib
+
+    # 5. Parent source file cannot be leaked
     status_src, body_src = asyncio.run(_raw_asgi_get("/../../backend/app/main.py"))
     assert status_src == 404
     assert b"FastAPI" not in body_src
 
-    # 5. Legitimate SPA routes continue to work
+    # 6. Legitimate static files and SPA routes serve from tmp_path dist
+    resp_icon = client.get("/favicon.ico")
+    assert resp_icon.status_code == 200
+    assert resp_icon.content == b"TMP-FAVICON"
+
     resp_root = client.get("/")
     assert resp_root.status_code == 200
-    assert b"<html" in resp_root.content.lower()
+    assert b"TMP SPA" in resp_root.content
 
     resp_spa = client.get("/transactions")
     assert resp_spa.status_code == 200
-    assert b"<html" in resp_spa.content.lower()
+    assert b"TMP SPA" in resp_spa.content
 
 
 # ---------------------------------------------------------------------------

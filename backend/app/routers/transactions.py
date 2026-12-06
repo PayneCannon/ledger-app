@@ -344,12 +344,89 @@ def create_transaction(payload: TransactionCreate, db: Session = Depends(get_db)
     return _serialize_tx(tx_loaded)
 
 
+def _find_legacy_loan_payment(db: Session, tx: Transaction) -> Optional[LoanPayment]:
+    """Fallback lookup for pre-migration principal balance_adjust rows without principal_tx_id."""
+    if tx.source != "loan_payment" or tx.tx_type != "balance_adjust":
+        return None
+    tx_abs = round(abs(float(tx.amount)), 2)
+    candidates = list(
+        db.scalars(
+            select(LoanPayment)
+            .options(joinedload(LoanPayment.liability))
+            .where(
+                LoanPayment.principal_tx_id.is_(None),
+                LoanPayment.payment_date == tx.occurred_at.date(),
+            )
+        ).all()
+    )
+    for cand in candidates:
+        if abs(float(cand.principal_paid) - tx_abs) <= 0.02 and (
+            not cand.liability or (tx.note and cand.liability.name in tx.note)
+        ):
+            return cand
+    return None
+
+
+def _get_wealth_link_label(db: Session, tx: Transaction) -> Optional[str]:
+    """Return Chinese label if tx is linked to AssetTrade, TermDeposit, or LoanPayment."""
+    if db.scalar(select(AssetTrade.id).where(AssetTrade.linked_tx_id == tx.id).limit(1)) is not None:
+        return "投資交易（AssetTrade）"
+    if (
+        db.scalar(
+            select(TermDeposit.id)
+            .where(
+                or_(
+                    TermDeposit.open_tx_id == tx.id,
+                    TermDeposit.redeem_tx_id == tx.id,
+                    TermDeposit.interest_tx_id == tx.id,
+                )
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        return "定存單（TermDeposit）"
+    if (
+        db.scalar(
+            select(LoanPayment.id)
+            .where(or_(LoanPayment.tx_id == tx.id, LoanPayment.principal_tx_id == tx.id))
+            .limit(1)
+        )
+        is not None
+        or _find_legacy_loan_payment(db, tx) is not None
+    ):
+        return "貸款還款（LoanPayment）"
+    return None
+
+
 @router.put("/{tx_id}")
 def update_transaction(tx_id: int, payload: TransactionUpdate, db: Session = Depends(get_db)):
     tx = db.get(Transaction, tx_id)
     if not tx:
         raise HTTPException(status_code=404, detail="找不到交易紀錄")
     data = payload.model_dump(exclude_unset=True)
+
+    # Transactions linked to AssetTrade / TermDeposit / LoanPayment only allow editing `note`
+    wealth_link = _get_wealth_link_label(db, tx)
+    if wealth_link is not None:
+        disallowed = [k for k in data.keys() if k != "note"]
+        if disallowed:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"此交易關聯至{wealth_link}，僅允許修改備註（note），"
+                    f"禁止修改 {', '.join(disallowed)}；如需調整請至「投資理財」頁處理"
+                ),
+            )
+        if "note" in data:
+            tx.note = data["note"]
+        db.commit()
+        tx_loaded = db.scalar(
+            select(Transaction)
+            .options(joinedload(Transaction.account), joinedload(Transaction.to_account), joinedload(Transaction.category))
+            .where(Transaction.id == tx.id)
+        )
+        return _serialize_tx(tx_loaded)
 
     linked_adv = list(db.scalars(select(AdvanceItem).where(AdvanceItem.source_tx_id == tx_id)).all())
     linked_settlements = list(
@@ -575,24 +652,10 @@ def delete_transaction(tx_id: int, db: Session = Depends(get_db)):
         ).all()
     )
     # Legacy fallback for pre-migration principal balance_adjust rows whose principal_tx_id was not stored
-    if not linked_loan_payments and tx.source == "loan_payment" and tx.tx_type == "balance_adjust":
-        tx_abs = round(abs(float(tx.amount)), 2)
-        legacy_candidates = list(
-            db.scalars(
-                select(LoanPayment)
-                .options(joinedload(LoanPayment.liability))
-                .where(
-                    LoanPayment.principal_tx_id.is_(None),
-                    LoanPayment.payment_date == tx.occurred_at.date(),
-                )
-            ).all()
-        )
-        for cand in legacy_candidates:
-            if abs(float(cand.principal_paid) - tx_abs) <= 0.02 and (
-                not cand.liability or (tx.note and cand.liability.name in tx.note)
-            ):
-                linked_loan_payments.append(cand)
-                break
+    if not linked_loan_payments:
+        legacy_lp = _find_legacy_loan_payment(db, tx)
+        if legacy_lp is not None:
+            linked_loan_payments.append(legacy_lp)
 
     restored_principal = 0.0
     for lp in linked_loan_payments:

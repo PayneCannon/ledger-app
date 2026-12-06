@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
+  AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
   ChevronDown,
@@ -345,6 +346,17 @@ export function DashboardPage({ onDrilldown, refreshKey }: DashboardPageProps) {
 
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">{error}</div>
+      )}
+
+      {data?.warnings && data.warnings.length > 0 && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <div className="space-y-1">
+            {data.warnings.map((w, idx) => (
+              <div key={idx}>{w}</div>
+            ))}
+          </div>
+        </div>
       )}
 
       {/* KPI Cards */}

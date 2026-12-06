@@ -68,6 +68,24 @@ def get_baseline_date(db: Session) -> date:
     return date.fromisoformat(get_default_baseline_date())
 
 
+def ensure_default_baseline_date(db: Session) -> str:
+    """Persist a fixed baseline_date in app_settings on first boot if not already set."""
+    setting = db.get(AppSetting, "baseline_date")
+    if setting and setting.value and setting.value.strip():
+        try:
+            date.fromisoformat(setting.value.strip())
+            return setting.value.strip()
+        except ValueError:
+            pass
+    default_val = get_default_baseline_date()
+    if setting is None:
+        db.add(AppSetting(key="baseline_date", value=default_val))
+    else:
+        setting.value = default_val
+    db.commit()
+    return default_val
+
+
 def compute_account_balances(db: Session, as_of: Optional[date] = None) -> list[dict[str, Any]]:
     global_baseline = get_baseline_date(db)
     accounts = list(
@@ -262,8 +280,11 @@ def compute_analytics(
         fx_rates = get_fx_rates_to_twd(db)
 
     fx_rates_used: dict[str, float] = {}
+    missing_fx_currencies: set[str] = set()
+    missing_fx_tx_count = 0
 
-    def _effective_amount(tx: Transaction) -> float:
+    def _effective_amount(tx: Transaction, *, count_missing: bool = False) -> Optional[float]:
+        nonlocal missing_fx_tx_count
         if currency != "ALL":
             return float(tx.amount)
         tx_cur = (tx.currency or "TWD").strip().upper()
@@ -271,8 +292,13 @@ def compute_analytics(
             rate = 1.0
         elif tx.fx_rate and float(tx.fx_rate) > 0:
             rate = float(tx.fx_rate)
+        elif tx_cur in fx_rates and fx_rates[tx_cur] > 0:
+            rate = fx_rates[tx_cur]
         else:
-            rate = fx_rates.get(tx_cur, 1.0)
+            missing_fx_currencies.add(tx_cur)
+            if count_missing:
+                missing_fx_tx_count += 1
+            return None
         fx_rates_used[tx_cur] = rate
         return float(tx.amount) * rate
 
@@ -293,15 +319,15 @@ def compute_analytics(
     for tx in rows:
         cat = tx.category
         is_adv = bool(cat and cat.is_advance_related)
-        eff_amt = _effective_amount(tx)
         if exclude_advances and is_adv:
-            if tx.tx_type == "expense":
-                excluded_adv_expense += eff_amt
-            else:
-                excluded_adv_income += eff_amt
+            eff_adv = _effective_amount(tx, count_missing=False)
+            if eff_adv is not None:
+                if tx.tx_type == "expense":
+                    excluded_adv_expense += eff_adv
+                else:
+                    excluded_adv_income += eff_adv
             continue
 
-        tx_count += 1
         tx_cur = (tx.currency or "TWD").strip().upper()
         by_currency_raw[tx_cur]["tx_count"] += 1
         if tx.tx_type == "income":
@@ -309,6 +335,12 @@ def compute_analytics(
         else:
             by_currency_raw[tx_cur]["expense"] += float(tx.amount)
 
+        eff_amt = _effective_amount(tx, count_missing=True)
+        if eff_amt is None:
+            # Skip unconverted currencies from TWD aggregation instead of assuming rate=1.0
+            continue
+
+        tx_count += 1
         bkey = _bucket_key(tx.occurred_at, granularity)
         parent_name = cat.parent_name if cat else "未分類"
         child_name = cat.name if cat else "未分類"
@@ -410,7 +442,9 @@ def compute_analytics(
         for tx in c_rows:
             if exclude_advances and tx.category and tx.category.is_advance_related:
                 continue
-            c_eff = _effective_amount(tx)
+            c_eff = _effective_amount(tx, count_missing=False)
+            if c_eff is None:
+                continue
             if tx.tx_type == "income":
                 c_inc += c_eff
             else:
@@ -440,6 +474,19 @@ def compute_analytics(
         for cur, vals in sorted(by_currency_raw.items())
     }
 
+    missing_list = sorted(missing_fx_currencies)
+    warnings: list[str] = []
+    if currency == "ALL" and missing_list:
+        cur_str = "、".join(missing_list)
+        if missing_fx_tx_count > 0:
+            warnings.append(
+                f"找不到 {cur_str} 對 TWD 的匯率，已略過 {missing_fx_tx_count} 筆該幣別收支（未以 1:1 混算）；請至「投資理財」頁新增該幣別匯率後再檢視。"
+            )
+        else:
+            warnings.append(
+                f"比較期間包含缺少對 TWD 匯率的幣別（{cur_str}），已略過未換算交易；請至「投資理財」頁設定匯率。"
+            )
+
     return {
         "range": {
             "start_date": start_date.isoformat(),
@@ -457,6 +504,8 @@ def compute_analytics(
         },
         "currency_counts": dict(currency_counts),
         "fx_rates_used": fx_rates_used if currency == "ALL" else {},
+        "missing_fx_currencies": missing_list if currency == "ALL" else [],
+        "warnings": warnings,
         "by_currency": by_currency,
         "kpis": {
             "total_income": round(total_income, 2),
